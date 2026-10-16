@@ -1,0 +1,1215 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BDA Document Agent - 작업계획서 자동 작성</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React 18 & ReactDOM -->
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <!-- Babel for JSX -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Pretendard:wght@300;400;500;600;700&display=swap');
+    body {
+      font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #F1F5F9;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #CBD5E1;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900 antialiased h-screen flex flex-col overflow-x-hidden">
+
+  <div id="root" class="h-full flex flex-col"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    const DEFAULT_MODELS = [
+      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', desc: '최신 플래그십 Flash 모델 (고성능)', badge: '최신' },
+      { id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash', desc: '복잡한 아키텍처 및 런북 심층 분석', badge: '고성능' },
+      { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', desc: '안정적인 성능과 높은 정확도', badge: '안정' },
+      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', desc: '빠른 응답과 무료 쿼터 최적화', badge: '추천' },
+      { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite', desc: '초경량/고속 응답 모델', badge: '빠름' },
+    ];
+
+    const STORAGE_KEY = "BDA_DOC_AGENT_AI_CONFIG";
+    const ACTIVE_SESSION_KEY = "BDA_DOC_AGENT_ACTIVE_SESSION_ID";
+    const LOCAL_SESSIONS_KEY = "BDA_DOC_AGENT_LOCAL_SESSIONS";
+
+    function createWelcomeMessage() {
+      return {
+        id: 1,
+        sender: "bot",
+        text: "안녕하세요! **BDA 사내 작업계획서 자동 작성 & 기술 지원 Agent**입니다.\n\n사내 **Outline 위키(docs.opsman.kr)**와 **Firestore(사내 슬랙 운영 히스토리)**를 실시간으로 검색하여 기술/운영 문의에 답변하고, 사내 실제 **원본 서식 엑셀(.xlsx)** 작업계획서를 자동으로 작성해 드립니다.\n\n궁금한 점을 질문하시거나 작업계획서 작성을 요청해 주세요!",
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        references: [],
+        firestore_references: []
+      };
+    }
+
+    function getInitialConfig() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) return JSON.parse(saved);
+      } catch (e) {}
+      return {
+        activeKeyKind: "aistudio",
+        aiStudioKey: "",
+        agentPlatformKey: "",
+        model: "gemini-3.5-flash-lite",
+        projectId: ""
+      };
+    }
+
+    function getLocalSessionsMap() {
+      try {
+        const raw = localStorage.getItem(LOCAL_SESSIONS_KEY);
+        if (raw) return JSON.parse(raw);
+      } catch (e) {}
+      return {};
+    }
+
+    function saveLocalSession(sid, title, msgs, projectScope) {
+      try {
+        const map = getLocalSessionsMap();
+        const userCount = (msgs || []).filter((m) => m.sender === "user").length;
+        const searchableText = (msgs || []).map((m) => (m.text || "").slice(0, 300)).join(" ").slice(0, 1500);
+        const now = Date.now() / 1000;
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const updatedStr = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        map[sid] = {
+          session_id: sid,
+          title: title || map[sid]?.title || "새 대화",
+          project_scope: projectScope || map[sid]?.project_scope || null,
+          updated_at: now,
+          updated_str: updatedStr,
+          user_message_count: userCount,
+          message_count: (msgs || []).length,
+          searchable_text: searchableText,
+          ui_messages: msgs
+        };
+        localStorage.setItem(LOCAL_SESSIONS_KEY, JSON.stringify(map));
+      } catch (e) {}
+    }
+
+    function removeLocalSession(sid) {
+      try {
+        const map = getLocalSessionsMap();
+        delete map[sid];
+        localStorage.setItem(LOCAL_SESSIONS_KEY, JSON.stringify(map));
+      } catch (e) {}
+    }
+
+    function getInitialSessionId() {
+      try {
+        const savedSid = localStorage.getItem(ACTIVE_SESSION_KEY);
+        if (savedSid) return savedSid;
+      } catch (e) {}
+      const newSid = "session_" + Math.random().toString(36).substr(2, 9);
+      try {
+        localStorage.setItem(ACTIVE_SESSION_KEY, newSid);
+      } catch (e) {}
+      return newSid;
+    }
+
+    function App() {
+      const [aiConfig, setAiConfig] = useState(getInitialConfig());
+      const [isModalOpen, setIsModalOpen] = useState(false);
+      const [sessionId, setSessionId] = useState(getInitialSessionId);
+      const [messages, setMessages] = useState(() => {
+        const sid = getInitialSessionId();
+        const map = getLocalSessionsMap();
+        if (map[sid] && Array.isArray(map[sid].ui_messages) && map[sid].ui_messages.length > 0) {
+          return map[sid].ui_messages;
+        }
+        return [createWelcomeMessage()];
+      });
+      const [sessionList, setSessionList] = useState([]);
+      const [sessionSearch, setSessionSearch] = useState("");
+      const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+      const [inputText, setInputText] = useState("");
+      const [historyNavIndex, setHistoryNavIndex] = useState(null);
+      const [draftBeforeHistory, setDraftBeforeHistory] = useState("");
+      const [loading, setLoading] = useState(false);
+      const [liveStatus, setLiveStatus] = useState(null);
+      const messagesEndRef = useRef(null);
+      const textareaRef = useRef(null);
+
+      // 현재 세션에서 사용자가 전송한 최근 최대 3개 메시지 (오래된 순 -> 최신 순)
+      const recentUserHistory = messages
+        .filter((m) => m.sender === "user" && m.text && m.text.trim())
+        .map((m) => m.text)
+        .slice(-3);
+
+      useEffect(() => {
+        if (textareaRef.current) {
+          textareaRef.current.style.height = "auto";
+          const nextHeight = Math.min(textareaRef.current.scrollHeight, 160);
+          textareaRef.current.style.height = `${Math.max(nextHeight, 46)}px`;
+        }
+      }, [inputText]);
+
+      // 모달 상태
+      const [modalConfig, setModalConfig] = useState(aiConfig);
+      const [testStatus, setTestStatus] = useState("idle");
+      const [testMessage, setTestMessage] = useState("");
+      const [customModel, setCustomModel] = useState("");
+
+      const buildInitialLiveStatus = (text) => {
+        const lineCount = text.split("\n").filter((l) => l.trim()).length;
+        const isList = lineCount < 4 && text.length < 120 &&
+          ["목록", "리스트", "최근", "내역", "이력", "조회"].some((k) => text.includes(k)) &&
+          !["작성", "만들어", "생성", "써줘", "바탕으로"].some((k) => text.includes(k));
+        const isPlan = lineCount >= 4 ||
+          (["작업계획서", "작업 계획서", "계획서", "엑셀"].some((k) => text.includes(k)) &&
+            ["작성", "만들어", "생성", "써줘", "초안", "부탁", "바탕으로"].some((k) => text.includes(k))) ||
+          /[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+/.test(text);
+
+        if (isList) {
+          return {
+            active: true,
+            subagent: "WorkPlanHistorySubAgent",
+            subagent_label: "📋 이력 조회 서브 에이전트 (WorkPlanHistorySubAgent)",
+            current_step: "Supervisor(IntentRouter) 의도 분석 및 Outline 위키 작업계획서 컬렉션 조회 준비 중...",
+            steps: [
+              { step: "🧭 Supervisor · IntentRouter: 목록 조회 의도 감지 → WorkPlanHistorySubAgent 라우팅", status: "running" },
+              { step: "📚 OutlineClient: 사내 위키 과제별 26년 폴더 최신 작업계획서 실시간 조회", status: "pending" },
+              { step: "📋 최신순 정렬 및 참조 문서 캐싱", status: "pending" }
+            ]
+          };
+        }
+        if (isPlan) {
+          return {
+            active: true,
+            subagent: "WorkPlanGeneratorSubAgent",
+            subagent_label: "📊 작업계획서 생성 서브 에이전트 (WorkPlanGeneratorSubAgent)",
+            current_step: "Supervisor(IntentRouter) 입력 내용 충분성(Completeness) 평가 및 WorkPlanGeneratorSubAgent 호출 중...",
+            steps: [
+              { step: "🧭 Supervisor · IntentRouter: 작업계획서 요청 및 입력 내용 충분성(NONE / PARTIAL / SUFFICIENT) 분석", status: "running" },
+              { step: "📝 사용자 입력 내용 구조화 추출 및 사내 표준 런북 컨텍스트 점검", status: "pending" },
+              { step: "📊 부족 정보 안내 또는 사내 원본 서식(.xlsx) 엑셀 파일 즉시 빌드", status: "pending" }
+            ]
+          };
+        }
+        return {
+          active: true,
+          subagent: "TechSupportQASubAgent",
+          subagent_label: "💬 기술/운영 Q&A 서브 에이전트 (TechSupportQASubAgent)",
+          current_step: "사내 데이터(Outline 위키 · Firestore 슬랙) 우선 검색 및 Google 검색(Grounding) 준비 중...",
+          steps: [
+            { step: "🧭 Supervisor · IntentRouter: 작업 방법 / 제품 설명 / 자연어 질문 의도 감지 → TechSupportQASubAgent 라우팅", status: "running" },
+            { step: "📚 OutlineClient & 🔥 FirestoreClient: 사내 위키 및 슬랙 운영 히스토리 우선 검색", status: "pending" },
+            { step: "🌐 사내 데이터 적합성 검증 및 필요시 Google 검색(Grounding) 연동 답변 생성", status: "pending" }
+          ]
+        };
+      };
+
+      useEffect(() => {
+        if (!loading) return;
+        let cancelled = false;
+        const timer = setInterval(async () => {
+          try {
+            const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/status`);
+            if (res.ok && !cancelled) {
+              const st = await res.json();
+              if (st && st.subagent && st.steps && st.steps.length > 0) {
+                setLiveStatus(st);
+              }
+            }
+          } catch (e) {}
+        }, 400);
+        return () => {
+          cancelled = true;
+          clearInterval(timer);
+        };
+      }, [loading, sessionId]);
+
+      const refreshSessionList = async () => {
+        const localMap = getLocalSessionsMap();
+        try {
+          const res = await fetch("/api/sessions");
+          if (res.ok) {
+            const data = await res.json();
+            const serverSessions = data.sessions || [];
+            const mergedMap = { ...localMap };
+            for (const s of serverSessions) {
+              mergedMap[s.session_id] = {
+                ...(mergedMap[s.session_id] || {}),
+                ...s
+              };
+            }
+            const mergedList = Object.values(mergedMap).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+            setSessionList(mergedList);
+            return;
+          }
+        } catch (e) {}
+        const fallbackList = Object.values(localMap).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+        setSessionList(fallbackList);
+      };
+
+      const loadSessionById = async (targetSid) => {
+        setSessionId(targetSid);
+        try {
+          localStorage.setItem(ACTIVE_SESSION_KEY, targetSid);
+        } catch (e) {}
+
+        const localMap = getLocalSessionsMap();
+        const localMsgs = localMap[targetSid]?.ui_messages;
+        if (Array.isArray(localMsgs) && localMsgs.length > 0) {
+          setMessages(localMsgs);
+        }
+
+        try {
+          const res = await fetch(`/api/sessions/${encodeURIComponent(targetSid)}`);
+          if (res.ok) {
+            const detail = await res.json();
+            if (Array.isArray(detail.ui_messages) && detail.ui_messages.length > 0) {
+              if (!localMsgs || detail.ui_messages.length >= localMsgs.length) {
+                setMessages(detail.ui_messages);
+                saveLocalSession(targetSid, detail.title, detail.ui_messages, detail.project_scope);
+              }
+            }
+          }
+        } catch (e) {}
+        refreshSessionList();
+      };
+
+      useEffect(() => {
+        loadSessionById(sessionId);
+      }, []);
+
+      useEffect(() => {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }, [messages, loading, liveStatus]);
+
+      const handleNewSession = () => {
+        if (loading) return;
+        const newSid = "session_" + Math.random().toString(36).substr(2, 9);
+        const initMsgs = [createWelcomeMessage()];
+        setSessionId(newSid);
+        setMessages(initMsgs);
+        setHistoryNavIndex(null);
+        setDraftBeforeHistory("");
+        try {
+          localStorage.setItem(ACTIVE_SESSION_KEY, newSid);
+        } catch (e) {}
+        saveLocalSession(newSid, "새 대화", initMsgs, null);
+        refreshSessionList();
+      };
+
+      const handleDeleteSession = async (e, targetSid) => {
+        e.stopPropagation();
+        removeLocalSession(targetSid);
+        try {
+          await fetch(`/api/sessions/${encodeURIComponent(targetSid)}`, { method: "DELETE" });
+        } catch (err) {}
+
+        if (targetSid === sessionId) {
+          const remaining = sessionList.filter((s) => s.session_id !== targetSid);
+          if (remaining.length > 0) {
+            loadSessionById(remaining[0].session_id);
+          } else {
+            handleNewSession();
+          }
+        } else {
+          refreshSessionList();
+        }
+      };
+
+      const handleSend = async (textToSend) => {
+        const text = typeof textToSend === "string" ? textToSend : inputText;
+        if (!text.trim() || loading) return;
+
+        const activeKey = aiConfig.activeKeyKind === "agentplatform" 
+          ? aiConfig.agentPlatformKey 
+          : aiConfig.aiStudioKey;
+
+        const userMsg = {
+          id: Date.now(),
+          sender: "user",
+          text: text,
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        };
+
+        const nextMsgsAfterUser = [...messages, userMsg];
+        setMessages(nextMsgsAfterUser);
+        const autoTitle = text.trim().slice(0, 34) + (text.trim().length > 34 ? "..." : "");
+        const existingSession = sessionList.find((s) => s.session_id === sessionId);
+        const currentTitle = (!existingSession || existingSession.title === "새 대화") ? autoTitle : existingSession.title;
+        saveLocalSession(sessionId, currentTitle, nextMsgsAfterUser, existingSession?.project_scope);
+        refreshSessionList();
+
+        setInputText("");
+        setHistoryNavIndex(null);
+        setDraftBeforeHistory("");
+        setLiveStatus(buildInitialLiveStatus(text));
+        setLoading(true);
+
+        try {
+          const res = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              session_id: sessionId,
+              message: text,
+              ai_config: {
+                ...aiConfig,
+                apiKey: activeKey
+              }
+            })
+          });
+
+          if (!res.ok) throw new Error("서버 응답 오류");
+
+          const data = await res.json();
+          const botMsg = {
+            id: Date.now() + 1,
+            sender: "bot",
+            text: data.reply,
+            download_url: data.download_url,
+            filename: data.filename,
+            references: data.references || [],
+            firestore_references: data.firestore_references || [],
+            subagent: data.subagent,
+            subagent_label: data.subagent_label,
+            execution_steps: data.execution_steps || [],
+            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          };
+
+          setMessages((prev) => {
+            const updated = [...prev, botMsg];
+            saveLocalSession(
+              sessionId,
+              data.session_title || currentTitle,
+              updated,
+              data.project_scope || existingSession?.project_scope
+            );
+            return updated;
+          });
+          refreshSessionList();
+        } catch (err) {
+          setMessages((prev) => {
+            const updated = [
+              ...prev,
+              {
+                id: Date.now() + 1,
+                sender: "bot",
+                text: "⚠️ 서버 통신 중 오류가 발생했습니다. 백엔드가 실행 중인지 확인해주세요.",
+                time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              }
+            ];
+            saveLocalSession(sessionId, currentTitle, updated, existingSession?.project_scope);
+            return updated;
+          });
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      const handleKeyPress = (e) => {
+        if (e.nativeEvent && e.nativeEvent.isComposing) return;
+
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          handleSend();
+          return;
+        }
+
+        // 화살표 위(ArrowUp): 최근 3개 전송 메시지 중 이전 메시지로 이동
+        if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+          if (recentUserHistory.length === 0) return;
+
+          if (historyNavIndex !== null) {
+            e.preventDefault();
+            const nextIdx = Math.max(0, historyNavIndex - 1);
+            setHistoryNavIndex(nextIdx);
+            setInputText(recentUserHistory[nextIdx]);
+            return;
+          }
+
+          // 히스토리 탐색 중이 아닐 때는 입력창이 비어 있거나 커서가 첫 번째 줄에 있을 때만 작동
+          const cursorPos = e.target.selectionStart || 0;
+          const isAtFirstLine = !inputText.slice(0, cursorPos).includes("\n");
+          if (!inputText.trim() || isAtFirstLine) {
+            e.preventDefault();
+            setDraftBeforeHistory(inputText);
+            const lastIdx = recentUserHistory.length - 1;
+            setHistoryNavIndex(lastIdx);
+            setInputText(recentUserHistory[lastIdx]);
+          }
+          return;
+        }
+
+        // 화살표 아래(ArrowDown): 최근 3개 전송 메시지 중 다음 메시지 또는 원래 입력 초안으로 복귀
+        if (e.key === "ArrowDown" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+          if (historyNavIndex !== null) {
+            e.preventDefault();
+            if (historyNavIndex < recentUserHistory.length - 1) {
+              const nextIdx = historyNavIndex + 1;
+              setHistoryNavIndex(nextIdx);
+              setInputText(recentUserHistory[nextIdx]);
+            } else {
+              setHistoryNavIndex(null);
+              setInputText(draftBeforeHistory);
+            }
+          }
+        }
+      };
+
+      const handleReset = async () => {
+        handleNewSession();
+      };
+
+      const handleDownload = async (e, downloadUrl, filename) => {
+        if (e) e.preventDefault();
+        try {
+          const targetUrl = encodeURI(downloadUrl);
+          const res = await fetch(targetUrl);
+          if (!res.ok) {
+            throw new Error(`파일 다운로드 실패 (HTTP ${res.status})`);
+          }
+          const blob = await res.blob();
+          const blobUrl = window.URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = blobUrl;
+          link.download = filename || "작업계획서.xlsx";
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          setTimeout(() => window.URL.revokeObjectURL(blobUrl), 3000);
+        } catch (err) {
+          console.error("엑셀 다운로드 오류:", err);
+          alert("엑셀 파일 다운로드 중 오류가 발생했습니다: " + err.message);
+        }
+      };
+
+      // AI 설정 저장
+      const handleSaveConfig = () => {
+        setAiConfig(modalConfig);
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(modalConfig));
+        } catch (e) {}
+        setIsModalOpen(false);
+      };
+
+      // 키 연결 테스트
+      const handleTestConnection = async () => {
+        const activeKey = modalConfig.activeKeyKind === "agentplatform" 
+          ? modalConfig.agentPlatformKey 
+          : modalConfig.aiStudioKey;
+
+        if (!activeKey.trim()) {
+          setTestStatus("error");
+          setTestMessage("API Key가 비어 있습니다. 키를 먼저 입력해주세요.");
+          return;
+        }
+
+        setTestStatus("testing");
+        setTestMessage("Gemini 모델 호출 테스트 중...");
+
+        try {
+          const res = await fetch("/api/probe-key", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              apiKey: activeKey,
+              keyKind: modalConfig.activeKeyKind,
+              model: modalConfig.model,
+              projectId: modalConfig.projectId
+            })
+          });
+          const data = await res.json();
+          if (data.success) {
+            setTestStatus("success");
+            setTestMessage(data.message);
+          } else {
+            setTestStatus("error");
+            setTestMessage("연결 실패: " + data.message);
+          }
+        } catch (e) {
+          setTestStatus("error");
+          setTestMessage("테스트 요청 실패: " + e.message);
+        }
+      };
+
+      const activeKeyPresent = Boolean(
+        aiConfig.activeKeyKind === "agentplatform" 
+          ? aiConfig.agentPlatformKey 
+          : aiConfig.aiStudioKey
+      );
+
+      const filteredSessions = sessionList.filter((s) => {
+        if (!sessionSearch.trim()) return true;
+        const q = sessionSearch.toLowerCase();
+        return (
+          (s.title || "").toLowerCase().includes(q) ||
+          (s.project_scope || "").toLowerCase().includes(q) ||
+          (s.searchable_text || "").toLowerCase().includes(q)
+        );
+      });
+
+      return (
+        <div class="flex flex-col h-screen max-w-7xl mx-auto w-full bg-white shadow-2xl border-x border-slate-200 overflow-x-hidden">
+          
+          {/* Header */}
+          <header class="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between border-b border-slate-800 shrink-0">
+            <div class="flex items-center space-x-3">
+              <button
+                onClick={() => setIsSidebarOpen((prev) => !prev)}
+                title="대화 목록 사이드바 열기/닫기"
+                class="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 flex items-center justify-center text-sm transition"
+              >
+                🗂️
+              </button>
+              <div class="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center font-bold text-lg shadow-md shadow-blue-500/30">
+                📄
+              </div>
+              <div>
+                <h1 class="font-bold text-lg flex items-center space-x-2">
+                  <span>BDA Document Agent</span>
+                  <span class="text-xs bg-blue-500/20 text-blue-300 border border-blue-400/30 px-2 py-0.5 rounded-full font-medium">React + FastAPI</span>
+                </h1>
+                <p class="text-xs text-slate-400 flex items-center space-x-2 mt-0.5">
+                  <span class="flex items-center space-x-1">
+                    <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                    <span>Outline Wiki + Firestore(slack_embeddings) 연동됨</span>
+                  </span>
+                  <span>•</span>
+                  <span class="text-blue-400 font-mono">
+                    {aiConfig.activeKeyKind === "agentplatform" ? "Vertex AI" : "AI Studio"} : {aiConfig.model}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div class="flex items-center space-x-2">
+              <button 
+                onClick={() => {
+                  setModalConfig(aiConfig);
+                  setTestStatus("idle");
+                  setIsModalOpen(true);
+                }}
+                class="text-xs bg-slate-800 hover:bg-slate-700 text-blue-300 px-3.5 py-2 rounded-lg border border-slate-700 hover:border-blue-500/50 transition flex items-center space-x-1.5 shadow-sm"
+              >
+                <span>⚙️ AI 모델/키 설정</span>
+                {activeKeyPresent && <span class="w-2 h-2 rounded-full bg-emerald-400"></span>}
+              </button>
+
+              <button 
+                onClick={handleNewSession}
+                class="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3.5 py-2 rounded-lg font-medium transition flex items-center space-x-1 shadow-sm"
+              >
+                <span>➕ 새 대화</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Body: Left Session History Sidebar + Right Chat Area */}
+          <div class="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+
+            {/* Left Sidebar: Saved Sessions */}
+            {isSidebarOpen && (
+              <aside class="w-72 shrink-0 bg-slate-900 text-slate-200 border-r border-slate-800 flex flex-col min-h-0">
+                <div class="p-3 border-b border-slate-800 space-y-2">
+                  <button
+                    onClick={handleNewSession}
+                    class="w-full py-2 px-3 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 shadow-md transition"
+                  >
+                    <span>➕ 새 대화 시작하기</span>
+                  </button>
+                  <div class="relative">
+                    <input
+                      type="text"
+                      value={sessionSearch}
+                      onChange={(e) => setSessionSearch(e.target.value)}
+                      placeholder="🔍 이전 대화 제목/내용 검색..."
+                      class="w-full bg-slate-800 text-slate-200 placeholder-slate-500 text-xs px-3 py-1.5 rounded-lg border border-slate-700 focus:outline-none focus:border-blue-500"
+                    />
+                    {sessionSearch && (
+                      <button
+                        onClick={() => setSessionSearch("")}
+                        class="absolute right-2 top-1.5 text-xs text-slate-400 hover:text-white"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div class="px-3 py-2 text-[11px] font-semibold text-slate-400 flex items-center justify-between">
+                  <span>💬 세션별 대화 목록 ({filteredSessions.length})</span>
+                  <span class="text-[10px] text-slate-500">자동 저장됨</span>
+                </div>
+
+                <div class="flex-1 overflow-y-auto px-2 pb-3 space-y-1 custom-scrollbar">
+                  {filteredSessions.length === 0 ? (
+                    <div class="text-xs text-slate-500 text-center py-8 px-3">
+                      저장된 대화 내역이 없습니다.
+                    </div>
+                  ) : (
+                    filteredSessions.map((s) => {
+                      const isActive = s.session_id === sessionId;
+                      return (
+                        <div
+                          key={s.session_id}
+                          onClick={() => loadSessionById(s.session_id)}
+                          class={`group rounded-xl p-2.5 cursor-pointer transition border flex items-start justify-between gap-2 ${
+                            isActive
+                              ? "bg-blue-600/20 border-blue-500/50 text-white"
+                              : "bg-slate-800/40 hover:bg-slate-800 border-transparent text-slate-300"
+                          }`}
+                        >
+                          <div class="min-w-0 flex-1">
+                            <div class="flex items-center gap-1.5 mb-1">
+                              {s.project_scope && (
+                                <span class="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono font-semibold shrink-0">
+                                  {s.project_scope}
+                                </span>
+                              )}
+                              <p class="text-xs font-medium truncate">
+                                {s.title || "새 대화"}
+                              </p>
+                            </div>
+                            <div class="flex items-center justify-between text-[10px] text-slate-400">
+                              <span>{s.updated_str || s.created_at || "방금"}</span>
+                              <span>대화 {s.message_count || 1}건</span>
+                            </div>
+                          </div>
+                          <button
+                            onClick={(e) => handleDeleteSession(e, s.session_id)}
+                            title="이 대화 세션 삭제"
+                            class="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-400 text-xs px-1 py-0.5 rounded transition shrink-0"
+                          >
+                            🗑️
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </aside>
+            )}
+
+            {/* Right Column: Main Chat */}
+            <div class="flex-1 flex flex-col min-w-0 min-h-0 overflow-x-hidden">
+
+              {/* Quick Action Suggestions */}
+              <div class="bg-slate-100/90 px-5 py-2 border-b border-slate-200 flex flex-wrap items-center gap-1.5 text-xs text-slate-600 shrink-0">
+                <span class="font-semibold text-slate-500 shrink-0 mr-1">과제별 빠른 요청:</span>
+                <button 
+                  onClick={() => handleSend("DQA 최근 작업계획서 목록 확인해줘")}
+                  class="bg-amber-50 border border-amber-200 text-amber-800 hover:bg-amber-100 px-2.5 py-1 rounded-full transition shadow-sm font-medium"
+                >
+                  📋 "DQA 최근 작업계획서 목록 확인해줘"
+                </button>
+                <button 
+                  onClick={() => handleSend("DQA 사용자 추가 작업계획서 작성해줘")}
+                  class="bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100 px-2.5 py-1 rounded-full transition shadow-sm font-medium"
+                >
+                  🎯 "DQA 사용자 추가 작업계획서 작성해줘"
+                </button>
+                <button 
+                  onClick={() => handleSend("SCOUTER 사용자 추가 작업계획서 작성해줘")}
+                  class="bg-indigo-50 border border-indigo-200 text-indigo-700 hover:bg-indigo-100 px-2.5 py-1 rounded-full transition shadow-sm font-medium"
+                >
+                  🎯 "SCOUTER 사용자 추가 작업계획서 작성해줘"
+                </button>
+                <button 
+                  onClick={() => handleSend("DHS 사용자 추가 작업계획서 작성해줘")}
+                  class="bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 px-2.5 py-1 rounded-full transition shadow-sm font-medium"
+                >
+                  🎯 "DHS 사용자 추가 작업계획서 작성해줘"
+                </button>
+                <button 
+                  onClick={() => handleSend("bda-analytics-dev 그룹에 gildong.hong@samsung.com 추가 작업계획서 써줘")}
+                  class="bg-white border border-slate-300 hover:border-blue-500 hover:text-blue-600 px-2.5 py-1 rounded-full transition shadow-sm"
+                >
+                  💡 "bda-analytics-dev 추가"
+                </button>
+              </div>
+
+              {/* Chat Message List */}
+              <div class="flex-1 overflow-y-auto overflow-x-hidden p-5 space-y-5 custom-scrollbar bg-slate-50/50">
+                {messages.map((m) => (
+                  <div 
+                    key={m.id} 
+                    class={`flex w-full ${m.sender === "user" ? "justify-end" : "justify-start"}`}
+                  >
+                    <div class={`flex max-w-[88%] min-w-0 ${m.sender === "user" ? "flex-row-reverse" : "flex-row"} items-start`}>
+                      
+                      {/* Avatar */}
+                      <div class={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 font-bold text-sm ${
+                        m.sender === "user" 
+                          ? "bg-blue-600 text-white ml-3 shadow-md shadow-blue-500/20" 
+                          : "bg-slate-800 text-white mr-3 shadow-md"
+                      }`}>
+                        {m.sender === "user" ? "👤" : "🤖"}
+                      </div>
+
+                      {/* Bubble Content */}
+                      <div class="space-y-2.5 min-w-0 flex-1 max-w-full">
+                        <div class={`p-4 rounded-2xl shadow-sm leading-relaxed text-sm overflow-hidden break-words ${
+                          m.sender === "user" 
+                            ? "bg-blue-600 text-white rounded-tr-none" 
+                            : "bg-white text-slate-800 border border-slate-200 rounded-tl-none"
+                        }`}>
+                          {/* Sub-Agent Badge & Execution Steps Trace */}
+                          {m.sender === "bot" && m.subagent_label && (
+                            <div class="mb-3 pb-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                              <span class={`inline-flex items-center space-x-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full border ${
+                                m.subagent === "WorkPlanHistorySubAgent"
+                                  ? "bg-amber-50 text-amber-800 border-amber-200"
+                                  : m.subagent === "WorkPlanGeneratorSubAgent"
+                                  ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                  : "bg-indigo-50 text-indigo-800 border-indigo-200"
+                              }`}>
+                                <span class="w-1.5 h-1.5 rounded-full bg-current"></span>
+                                <span>{m.subagent_label}</span>
+                              </span>
+
+                              {m.execution_steps && m.execution_steps.length > 0 && (
+                                <details class="text-[11px] text-slate-500 w-full mt-1">
+                                  <summary class="cursor-pointer hover:text-blue-600 font-medium select-none inline-flex items-center space-x-1">
+                                    <span>🔍 에이전트 작업 단계 로그 보기 ({m.execution_steps.length}단계 완료)</span>
+                                  </summary>
+                                  <div class="mt-1.5 p-2.5 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1 text-[11px] text-slate-600">
+                                    {m.execution_steps.map((st, sIdx) => (
+                                      <div key={sIdx} class="flex items-start space-x-1.5">
+                                        <span class="text-emerald-600 shrink-0">✓</span>
+                                        <span class="break-words">{st.step}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </details>
+                              )}
+                            </div>
+                          )}
+
+                          <div class="whitespace-pre-wrap break-words" style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>{m.text}</div>
+
+                          {/* Referenced Documents Card */}
+                          {m.references && m.references.length > 0 && (
+                            <div class="mt-3 pt-3 border-t border-slate-100">
+                              <p class="text-xs font-semibold text-slate-500 mb-1.5 flex items-center space-x-1">
+                                <span>📚 참조한 사내 Outline 위키:</span>
+                              </p>
+                              <div class="space-y-1">
+                                {m.references.map((ref, idx) => (
+                                  <a
+                                    key={idx}
+                                    href={ref.url || "#"}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="bg-slate-50 hover:bg-blue-50/60 border border-slate-200 hover:border-blue-300 rounded-lg p-2 text-xs flex items-center justify-between min-w-0 gap-2 transition"
+                                  >
+                                    <span class="font-medium text-slate-700 hover:text-blue-700 truncate min-w-0 flex-1">📌 {ref.title}</span>
+                                    <span class="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded font-mono shrink-0 font-semibold">
+                                      {ref.date ? `${ref.date} · Outline` : (ref.project ? `${ref.project} 전용 런북` : '표준 런북 v2.1')}
+                                    </span>
+                                  </a>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Referenced Firestore Context Card */}
+                          {m.firestore_references && m.firestore_references.length > 0 && (
+                            <div class="mt-3 pt-3 border-t border-slate-100">
+                              <p class="text-xs font-semibold text-amber-700 mb-1.5 flex items-center space-x-1">
+                                <span>🔥 참조한 Firestore 컨텍스트 (사내 슬랙/운영 히스토리):</span>
+                              </p>
+                              <div class="space-y-1.5">
+                                {m.firestore_references.map((fs, idx) => (
+                                  <details
+                                    key={idx}
+                                    class="bg-amber-50/50 hover:bg-amber-50 border border-amber-200/80 rounded-lg p-2 text-xs transition group overflow-hidden"
+                                  >
+                                    <summary class="flex items-center justify-between cursor-pointer list-none min-w-0 gap-2">
+                                      <span class="font-medium text-slate-700 truncate min-w-0 flex-1">
+                                        💬 <span class="font-semibold text-amber-800">#{fs.channel}</span> · {fs.summary || fs.title}
+                                      </span>
+                                      <span class="text-[10px] bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-mono shrink-0 font-semibold">
+                                        {fs.date} · 댓글 {fs.reply_count || 0}개
+                                      </span>
+                                    </summary>
+                                    <div class="mt-2 pt-2 border-t border-amber-200/60 text-[11px] text-slate-600 whitespace-pre-wrap break-words font-mono bg-white/80 p-2 rounded max-h-48 overflow-y-auto overflow-x-hidden" style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>
+                                      {fs.content || fs.summary}
+                                    </div>
+                                  </details>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Excel Download Button Card (사내 원본 서식) */}
+                          {m.download_url && (
+                            <div class="mt-4 p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3 shadow-sm min-w-0">
+                              <div class="flex items-center space-x-3 min-w-0 flex-1">
+                                <div class="w-11 h-11 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-bold text-xl shadow-sm shrink-0">
+                                  📊
+                                </div>
+                                <div class="min-w-0 flex-1">
+                                  <p class="text-xs font-bold text-emerald-900 break-all">{m.filename}</p>
+                                  <p class="text-[11px] text-emerald-700 mt-0.5">
+                                    ✓ 사내 실제 엑셀 원본 서식 (요청개요, 영향범위, Step 1~3 CLI, 복구절차)
+                                  </p>
+                                </div>
+                              </div>
+                              
+                              <a 
+                                href={encodeURI(m.download_url)} 
+                                download={m.filename || "작업계획서.xlsx"}
+                                onClick={(e) => handleDownload(e, m.download_url, m.filename)}
+                                class="bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-xs px-4 py-2.5 rounded-lg shadow-md hover:shadow-emerald-600/30 transition flex items-center space-x-1.5 shrink-0 cursor-pointer"
+                              >
+                                <span>📥 원본 엑셀 다운로드</span>
+                              </a>
+                            </div>
+                          )}
+                        </div>
+
+                        <span class={`text-[11px] text-slate-400 block ${m.sender === "user" ? "text-right" : "text-left"}`}>
+                          {m.time}
+                        </span>
+                      </div>
+
+                    </div>
+                  </div>
+                ))}
+
+                {/* Live Sub-Agent Status & Step-by-Step Progress Card */}
+                {loading && (
+                  <div class="flex justify-start w-full">
+                    <div class="flex max-w-[88%] min-w-0 items-start">
+                      <div class="w-9 h-9 rounded-xl bg-slate-800 text-white mr-3 shadow-md flex items-center justify-center shrink-0 font-bold text-sm">
+                        🤖
+                      </div>
+                      <div class="bg-white border border-blue-200 px-4 py-3.5 rounded-2xl rounded-tl-none shadow-md space-y-2.5 min-w-[320px] max-w-2xl">
+                        {/* Active Sub-Agent Header */}
+                        <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                          <div class="flex items-center space-x-2">
+                            <span class="w-2.5 h-2.5 rounded-full bg-blue-600 animate-ping"></span>
+                            <span class="text-xs font-bold text-slate-800">
+                              {liveStatus?.subagent_label || "🎯 Supervisor 오케스트레이터 라우팅 중..."}
+                            </span>
+                          </div>
+                          <span class="text-[10px] bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded-full font-mono font-semibold shrink-0">
+                            작업 진행 중
+                          </span>
+                        </div>
+
+                        {/* Current Active Step Headline */}
+                        <div class="flex items-center space-x-2.5">
+                          <div class="w-4 h-4 border-2 border-blue-600 border-t-transparent rounded-full animate-spin shrink-0"></div>
+                          <span class="text-xs text-blue-700 font-semibold">
+                            {liveStatus?.current_step || "사용자 의도 분석 및 서브 에이전트 호출 중..."}
+                          </span>
+                        </div>
+
+                        {/* Step-by-Step Checklist */}
+                        {liveStatus?.steps && liveStatus.steps.length > 0 && (
+                          <div class="bg-slate-50 border border-slate-200/80 rounded-xl p-2.5 space-y-1.5 text-[11px]">
+                            {liveStatus.steps.map((st, idx) => (
+                              <div
+                                key={idx}
+                                class={`flex items-start space-x-2 ${
+                                  st.status === "done"
+                                    ? "text-emerald-700 font-medium"
+                                    : st.status === "running"
+                                    ? "text-blue-700 font-semibold"
+                                    : "text-slate-400"
+                                }`}
+                              >
+                                <span class="shrink-0 mt-0.5">
+                                  {st.status === "done" ? "✅" : st.status === "running" ? "⏳" : "⏺️"}
+                                </span>
+                                <span class="break-words">{st.step}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Input Box */}
+              <footer class="p-4 bg-white border-t border-slate-200 shrink-0">
+                {historyNavIndex !== null && recentUserHistory.length > 0 && (
+                  <div class="mb-2 flex items-center justify-between px-3 py-1.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-700">
+                    <span class="font-medium">
+                      🕘 최근 전송 메시지 불러옴 ({recentUserHistory.length - historyNavIndex}개 전 메시지 · 최대 {recentUserHistory.length}개)
+                    </span>
+                    <div class="flex items-center space-x-2">
+                      <span class="text-[11px] text-blue-500">↑ 이전 · ↓ 다음 · Enter 재전송</span>
+                      <button
+                        onClick={() => {
+                          setHistoryNavIndex(null);
+                          setInputText(draftBeforeHistory);
+                        }}
+                        class="text-[11px] px-1.5 py-0.5 rounded bg-blue-100 hover:bg-blue-200 text-blue-700 transition"
+                      >
+                        취소
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div class="flex items-end space-x-2">
+                  <textarea
+                    ref={textareaRef}
+                    rows={1}
+                    value={inputText}
+                    onChange={(e) => {
+                      setInputText(e.target.value);
+                      if (historyNavIndex !== null) setHistoryNavIndex(null);
+                    }}
+                    onKeyDown={handleKeyPress}
+                    placeholder="기술/운영 문의 또는 작업계획서 작성 요청을 입력하세요... (Enter: 전송 / Shift+Enter: 줄바꿈 / ↑↓: 최근 3개 메시지)"
+                    disabled={loading}
+                    style={{ minHeight: "46px", maxHeight: "160px" }}
+                    class="flex-1 px-4 py-2.5 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm shadow-sm resize-none overflow-y-auto leading-relaxed custom-scrollbar"
+                  />
+                  <button
+                    onClick={() => handleSend()}
+                    disabled={loading || !inputText.trim()}
+                    class={`px-5 py-3 rounded-xl font-medium text-sm transition shadow-md flex items-center space-x-1.5 shrink-0 ${
+                      loading || !inputText.trim()
+                        ? "bg-slate-200 text-slate-400 cursor-not-allowed"
+                        : "bg-blue-600 hover:bg-blue-700 text-white shadow-blue-500/20"
+                    }`}
+                  >
+                    <span>전송</span>
+                    <span>🚀</span>
+                  </button>
+                </div>
+                <p class="text-[11px] text-slate-400 text-center mt-2">
+                  <span class="font-medium text-slate-500">Enter</span> 전송 · <span class="font-medium text-slate-500">Shift + Enter</span> 줄바꿈 · <span class="font-medium text-slate-500">↑ / ↓</span> 최근 3개 메시지 불러오기 | 모든 대화 내역은 세션별로 자동 저장됩니다.
+                </p>
+              </footer>
+
+            </div>
+          </div>
+
+          {/* AI Settings Modal (mock-exam-app 아키텍처 기반) */}
+          {isModalOpen && (
+            <div class="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+              <div class="bg-white rounded-2xl shadow-2xl max-w-xl w-full border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
+                
+                {/* Modal Header */}
+                <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800">
+                  <div class="flex items-center space-x-2">
+                    <span class="text-lg">✨</span>
+                    <h3 class="font-bold text-base">Gemini API 키 및 AI 모델 설정</h3>
+                  </div>
+                  <button 
+                    onClick={() => setIsModalOpen(false)}
+                    class="text-slate-400 hover:text-white text-lg font-bold"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {/* Modal Body */}
+                <div class="p-6 space-y-6 overflow-y-auto custom-scrollbar text-sm">
+                  
+                  {/* Key Type Selection (AI Studio vs Vertex AI) */}
+                  <div class="space-y-3">
+                    <label class="font-bold text-slate-800 flex items-center space-x-1.5">
+                      <span>🔑 Gemini API Key 종류 선택</span>
+                    </label>
+
+                    {/* AI Studio Slot */}
+                    <div class={`p-3.5 rounded-xl border transition ${modalConfig.activeKeyKind === 'aistudio' ? 'border-blue-500 bg-blue-50/40' : 'border-slate-200 bg-slate-50'}`}>
+                      <label class="flex items-center space-x-2.5 cursor-pointer mb-2">
+                        <input 
+                          type="radio" 
+                          name="key_kind" 
+                          checked={modalConfig.activeKeyKind === 'aistudio'}
+                          onChange={() => setModalConfig({ ...modalConfig, activeKeyKind: 'aistudio' })}
+                          class="text-blue-600"
+                        />
+                        <span class="font-bold text-slate-800">Google AI Studio (무료 쿼터 / Lite 추천)</span>
+                        {modalConfig.activeKeyKind === 'aistudio' && (
+                          <span class="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-semibold">선택됨</span>
+                        )}
+                      </label>
+                      <input 
+                        type="password"
+                        placeholder="Google AI Studio 발급 키 (AIza... 또는 AQ...)"
+                        value={modalConfig.aiStudioKey}
+                        onChange={(e) => setModalConfig({ ...modalConfig, aiStudioKey: e.target.value })}
+                        class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                      />
+                      <p class="text-[11px] text-slate-500 mt-1">엔드포인트: generativelanguage.googleapis.com (gemini-3.5-flash-lite 최적화)</p>
+                    </div>
+
+                    {/* Vertex AI / Agent Platform Slot */}
+                    <div class={`p-3.5 rounded-xl border transition ${modalConfig.activeKeyKind === 'agentplatform' ? 'border-blue-500 bg-blue-50/40' : 'border-slate-200 bg-slate-50'}`}>
+                      <label class="flex items-center space-x-2.5 cursor-pointer mb-2">
+                        <input 
+                          type="radio" 
+                          name="key_kind" 
+                          checked={modalConfig.activeKeyKind === 'agentplatform'}
+                          onChange={() => setModalConfig({ ...modalConfig, activeKeyKind: 'agentplatform' })}
+                          class="text-blue-600"
+                        />
+                        <span class="font-bold text-slate-800">Vertex AI / Agent Platform (플래그십 Flash 지원)</span>
+                        {modalConfig.activeKeyKind === 'agentplatform' && (
+                          <span class="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-semibold">선택됨</span>
+                        )}
+                      </label>
+                      <input 
+                        type="password"
+                        placeholder="Gemini Enterprise / Vertex AI 인가 키"
+                        value={modalConfig.agentPlatformKey}
+                        onChange={(e) => setModalConfig({ ...modalConfig, agentPlatformKey: e.target.value })}
+                        class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                      />
+                      <div class="mt-2 flex items-center space-x-2">
+                        <input 
+                          type="text"
+                          placeholder="GCP Project ID (선택, 예: agentspace-475406)"
+                          value={modalConfig.projectId}
+                          onChange={(e) => setModalConfig({ ...modalConfig, projectId: e.target.value })}
+                          class="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                        />
+                      </div>
+                      <p class="text-[11px] text-slate-500 mt-1">엔드포인트: aiplatform.googleapis.com (gemini-3.8, 3.7, 3.6 flash 사용 가능)</p>
+                    </div>
+
+                  </div>
+
+                  {/* Model Selection List */}
+                  <div class="space-y-3">
+                    <label class="font-bold text-slate-800 flex items-center justify-between">
+                      <span>🤖 추론 모델 선택</span>
+                      <span class="text-xs text-blue-600 font-mono font-normal">선택: {modalConfig.model}</span>
+                    </label>
+
+                    <div class="grid grid-cols-1 gap-2 max-h-48 overflow-y-auto custom-scrollbar p-1">
+                      {DEFAULT_MODELS.map((m) => {
+                        const isSelected = modalConfig.model === m.id;
+                        return (
+                          <div 
+                            key={m.id}
+                            onClick={() => setModalConfig({ ...modalConfig, model: m.id })}
+                            class={`p-2.5 rounded-xl border cursor-pointer flex items-center justify-between transition ${
+                              isSelected ? 'border-blue-600 bg-blue-50/50 shadow-sm' : 'border-slate-200 hover:border-slate-300'
+                            }`}
+                          >
+                            <div class="flex items-center space-x-2.5">
+                              <input 
+                                type="radio" 
+                                name="model_choice" 
+                                checked={isSelected} 
+                                onChange={() => setModalConfig({ ...modalConfig, model: m.id })}
+                                class="text-blue-600"
+                              />
+                              <div>
+                                <p class="font-bold text-xs text-slate-800">{m.name}</p>
+                                <p class="text-[11px] text-slate-500">{m.desc}</p>
+                              </div>
+                            </div>
+                            <span class={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                              m.badge === '추천' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'
+                            }`}>
+                              {m.badge}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* 직접 입력 */}
+                    <div class="flex items-center space-x-2 pt-1">
+                      <input 
+                        type="text"
+                        placeholder="목록에 없는 모델 ID 직접 입력 (예: gemini-3.9-flash)"
+                        value={customModel}
+                        onChange={(e) => setCustomModel(e.target.value)}
+                        class="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                      />
+                      <button 
+                        onClick={() => {
+                          if (customModel.trim()) {
+                            setModalConfig({ ...modalConfig, model: customModel.trim() });
+                            setCustomModel("");
+                          }
+                        }}
+                        class="bg-slate-800 hover:bg-slate-700 text-white text-xs px-3 py-2 rounded-lg"
+                      >
+                        적용
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Feedback Message */}
+                  {testStatus !== "idle" && (
+                    <div class={`p-3 rounded-xl text-xs flex items-center space-x-2 ${
+                      testStatus === "testing" ? "bg-amber-50 text-amber-800 border border-amber-200" :
+                      testStatus === "success" ? "bg-emerald-50 text-emerald-800 border border-emerald-200" :
+                      "bg-rose-50 text-rose-800 border border-rose-200"
+                    }`}>
+                      <span>{testStatus === "testing" ? "⏳" : testStatus === "success" ? "✅" : "⚠️"}</span>
+                      <span>{testMessage}</span>
+                    </div>
+                  )}
+
+                </div>
+
+                {/* Modal Footer */}
+                <div class="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+                  <button 
+                    onClick={handleTestConnection}
+                    disabled={testStatus === "testing"}
+                    class="text-xs bg-white border border-slate-300 hover:border-blue-500 hover:text-blue-600 text-slate-700 px-3.5 py-2 rounded-lg font-medium transition shadow-sm flex items-center space-x-1.5"
+                  >
+                    <span>🔄 연결 테스트</span>
+                  </button>
+
+                  <div class="flex items-center space-x-2">
+                    <button 
+                      onClick={() => setIsModalOpen(false)}
+                      class="text-xs text-slate-600 hover:text-slate-800 px-3.5 py-2 font-medium"
+                    >
+                      취소
+                    </button>
+                    <button 
+                      onClick={handleSaveConfig}
+                      class="text-xs bg-blue-600 hover:bg-blue-700 text-white font-medium px-4 py-2 rounded-lg shadow-md transition"
+                    >
+                      설정 저장
+                    </button>
+                  </div>
+                </div>
+
+              </div>
+            </div>
+          )}
+
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<App />);
+  </script>
+</body>
+</html>
