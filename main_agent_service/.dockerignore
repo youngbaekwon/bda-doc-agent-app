@@ -1,0 +1,14 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore
+.env
+backend/generated_docs/
+generated_docs/
+data/
+test_*.py
+inspect_*.py
+query_*.py

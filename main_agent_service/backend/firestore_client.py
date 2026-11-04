@@ -15,6 +15,8 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 try:
+    import google.auth
+    from google.auth.transport.requests import Request as GoogleAuthRequest
     from google.cloud import firestore
     from google.cloud.firestore_v1.vector import Vector
     from google.cloud.firestore_v1.base_vector_query import DistanceMeasure
@@ -37,15 +39,17 @@ PROJECT_OPS_CHANNELS: Dict[str, List[str]] = {
     ],
     "SCOUTER": [
         "dhs-op",
+        "dhs-jira-noti",
         "scouter-service-alert",
         "cloit-in-devops",
         "cloit-in-all",
     ],
     "DHS": [
         "dhs-op",
+        "dhs-jira-noti",
+        "dhs-data-ops",
         "scouter-service-alert",
         "cloit-in-devops",
-        "cloit-in-all",
     ],
     "BDA": [
         "cloit-in-sa",
@@ -111,6 +115,22 @@ class FirestoreClient:
         if self._token_value and now < self._token_expires_at:
             return self._token_value
 
+        # 1. Cloud Run (K_SERVICE) 또는 서비스 계정 ADC 환경에서는 google.auth.default()로 자동 갱신 토큰 획득
+        if os.getenv("K_SERVICE") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
+            try:
+                creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+                if not creds.valid:
+                    creds.refresh(GoogleAuthRequest())
+                if creds.token:
+                    self._token_value = creds.token
+                    self._token_expires_at = now + 2400.0
+                    return creds.token
+            except Exception as e:
+                logger.debug("ADC 토큰 갱신 실패: %s", e)
+            if os.getenv("K_SERVICE"):
+                return None
+
+        # 2. 로컬 개발 환경에서는 gcloud CLI 토큰 활용
         try:
             cmd = "gcloud.cmd" if os.name == "nt" else "gcloud"
             token = subprocess.check_output(
@@ -130,6 +150,17 @@ class FirestoreClient:
     def _get_db(self):
         if not FIRESTORE_AVAILABLE:
             return None
+
+        # Cloud Run 환경에서는 서비스 계정 ADC가 자동 연결 및 갱신되므로 단일 인스턴스 재사용
+        if os.getenv("K_SERVICE"):
+            if self._db is not None:
+                return self._db
+            try:
+                self._db = firestore.Client(project=self.project_id)
+                return self._db
+            except Exception as e:
+                logger.warning("Cloud Run Firestore ADC 초기화 실패: %s", e)
+                return None
 
         now = time.time()
         if self._db is not None and now < self._token_expires_at:
@@ -153,16 +184,30 @@ class FirestoreClient:
         if not clean_text:
             return None
 
-        url = (
+        base_endpoint = (
             f"https://aiplatform.googleapis.com/v1/projects/{self.project_id}"
             f"/locations/global/publishers/google/models/{self.embedding_model}:predict"
-            f"?key={self.vertex_api_key}"
         )
+        url = f"{base_endpoint}?key={self.vertex_api_key}" if self.vertex_api_key else base_endpoint
         payload = {"instances": [{"content": clean_text}]}
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if not self.vertex_api_key:
+            token = self._get_gcloud_token()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
 
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.post(url, json=payload)
+                resp = await client.post(url, json=payload, headers=headers)
+                if resp.status_code != 200 and self.vertex_api_key:
+                    # API 키 실패 시 Cloud Run/로컬 ADC Bearer 토큰으로 2차 시도
+                    token = self._get_gcloud_token()
+                    if token:
+                        resp = await client.post(
+                            base_endpoint,
+                            json=payload,
+                            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+                        )
                 if resp.status_code == 200:
                     preds = resp.json().get("predictions", [])
                     if preds:
@@ -287,8 +332,11 @@ class FirestoreClient:
         if not reply_blocks:
             return cleaned_text[:max_len]
 
-        # 도메인이나 구체적인 키워드(길이 순/희소성 순)를 우선 탐색
-        generic_kws = {"cloud", "run", "google", "com", "연결", "안되는데", "작업", "권한", "요청", "설정", "확인"}
+        # 도메인이나 구체적인 기술/솔루션 키워드(예: brotli, nodejs, play.google.com 등)를 일반 수식어('취약점', '조치', '점검')보다 최우선 탐색
+        generic_kws = {
+            "cloud", "run", "google", "com", "연결", "안되는데", "작업", "권한", "요청", "설정", "확인",
+            "취약점", "보안취약점", "보안", "조치", "점검", "패치", "대응", "방법", "가이드", "업데이트",
+        }
         specific_kws = [k for k in keywords if k not in generic_kws]
         target_kws = specific_kws if specific_kws else keywords
 
@@ -296,7 +344,7 @@ class FirestoreClient:
         best_hits = 0
         for idx, block in enumerate(reply_blocks):
             b_lower = block.lower()
-            hits = sum(2 if "." in k else 1 for k in target_kws if k in b_lower)
+            hits = sum((4 if (k in specific_kws and re.search(r'[a-z0-9]', k)) else (2 if "." in k else 1)) for k in target_kws if k in b_lower)
             if hits > best_hits:
                 best_hits = hits
                 best_idx = idx
@@ -328,6 +376,15 @@ class FirestoreClient:
         q_lower = (query or "").lower()
         if scoped_project == "DQA" and any(k in q_lower for k in ["알람", "장애", "에러", "oom", "메모리", "실패", "alert"]):
             target_channels.extend(["dqa-gcp-alarm", "dqa-profile-alarm"])
+        if any(k in q_lower for k in ["grafana", "그라파나", "datasource", "데이터소스", "argocd", "jenkins", "keycloak", "교차"]):
+            for shared_ch in ("sadmin", "cloit-in-devops"):
+                if shared_ch not in target_channels:
+                    target_channels.append(shared_ch)
+        # 보안 취약점(CVE, Brotli, OpenJDK, Node.js, WAF 등)은 전사 공통 대응 이슈이므로 DQA/DHS/공통 운영 채널을 함께 탐색
+        if any(k in q_lower for k in ["취약점", "보안취약점", "cve", "보안", "패치", "waf", "armor", "brotli", "openjdk", "nodejs", "node.js", "bun", "node2shell"]):
+            for vuln_ch in ("dqa_bespin_ops", "dhs-op", "dhs-jira-noti", "dqa-mits", "sadmin", "cloit-in-devops"):
+                if vuln_ch not in target_channels:
+                    target_channels.append(vuln_ch)
 
         # 검색 키워드 추출 (도메인 형태 토큰 예: play.google.com 우선 보존)
         domain_tokens = [m.group(0).lower() for m in re.finditer(r'[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+', query or "")]
@@ -337,12 +394,20 @@ class FirestoreClient:
             kl = k.lower()
             if len(kl) >= 2 and kl.upper() not in ("DQA", "SCOUTER", "DHS", "BDA") and kl not in keywords:
                 keywords.append(kl)
+            if "보안취약점" in kl and "취약점" not in keywords:
+                keywords.append("취약점")
         # 원본 쿼리에서 BDP 티켓 번호나 주요 영문 토큰 보강
         extra_tokens = re.findall(r'[A-Za-z0-9_-]{3,}', query or "")
         for tok in extra_tokens:
             tl = tok.lower()
             if tl not in keywords and tl not in ("dqa", "scouter", "dhs", "bda"):
                 keywords.append(tl)
+
+        low_signal_fs_kws = {
+            "접근", "권한", "설정", "변경", "연동", "조회", "읽기", "쓰기", "생성", "삭제", "부여",
+            "계정", "그룹", "서비스", "데이터", "서버", "환경", "로그",
+            "dev", "stg", "prd", "prod", "gcp", "aws", "roles", "role", "bq",
+        }
 
         embed_query_text = " ".join(([scoped_project] if scoped_project else []) + domain_tokens + kw_list) if (domain_tokens or kw_list) else (query or "")
 
@@ -376,7 +441,7 @@ class FirestoreClient:
             item["_score"] = base_score
             scored_map[doc_id] = item
 
-        # (B) 운영 채널 문서 키워드 매칭 반영
+        # (B) 운영 채널 문서 키워드 매칭 반영 (고신호 기술 식별자 vs 일반 어휘 차등 가중치)
         for doc in channel_docs:
             doc_id = doc.get("id", "")
             if not doc_id:
@@ -389,14 +454,18 @@ class FirestoreClient:
                 continue
 
             kw_score = 0.0
+            broad_kor_modifiers = {"조치", "점검", "패치", "보안", "취약점", "보안취약점", "대응", "업데이트", "적용", "방법"}
             for k in matched_kws:
-                # 도메인(예: play.google.com)이나 티켓 번호 정확 매칭 시 높은 가중치 부여
-                if "." in k or k.startswith("bdp-"):
-                    kw_score += 1.2
-                elif k in summary_lower:
-                    kw_score += 0.35
+                is_high_signal = k not in low_signal_fs_kws and k not in broad_kor_modifiers and (len(k) >= 3 or "_" in k or "-" in k)
+                # 도메인(예: play.google.com), 언더스코어/하이픈 포함 리소스명(예: dqa_service_logs, sec-dqa-analytics-dev), 티켓 번호 매칭 시 높은 가중치 부여
+                if "." in k or k.startswith("bdp-") or "_" in k or (k.count("-") >= 2 and len(k) >= 10):
+                    kw_score += 1.25
+                elif is_high_signal and re.match(r'^[a-z0-9-]+$', k):
+                    kw_score += 1.15 if k in summary_lower else 0.95
+                elif is_high_signal:
+                    kw_score += 0.65 if k in summary_lower else 0.45
                 else:
-                    kw_score += 0.22
+                    kw_score += 0.25 if k in summary_lower else 0.15
 
             # 스레드 댓글(실제 답변/조치 내역)이 달린 대화 우대
             reply_cnt = int(doc.get("reply_count") or 0)
@@ -473,3 +542,116 @@ class FirestoreClient:
             "project_scope": scoped_project,
             "documents": formatted_docs,
         }
+
+    async def get_recent_project_activities(
+        self,
+        project_scope: str,
+        start_date: str,
+        end_date: Optional[str] = None,
+        limit: int = 8,
+    ) -> List[Dict[str, Any]]:
+        """
+        지정된 과제(DQA, DHS, SCOUTER, BDA)의 운영 슬랙 채널에서
+        특정 기간(start_date ~ end_date) 동안 신규 생성되었거나 신규 댓글 논의가 진행된
+        주요 작업/티켓/이슈 스레드를 조회하여 요약용 구조로 반환합니다.
+        """
+        proj = (project_scope or "DQA").upper()
+        channels = list(PROJECT_OPS_CHANNELS.get(proj, DEFAULT_COMMON_CHANNELS))
+        # 단순 모니터링 알람 채널보다는 실제 작업·티켓·운영 논의 채널 우선
+        channels = [c for c in channels if "monitor" not in c and "alert" not in c] or channels
+
+        docs = await asyncio.to_thread(self._fetch_channels_sync, channels)
+        if not docs:
+            return []
+
+        candidates: List[Dict[str, Any]] = []
+        daily_check_count = 0
+
+        for d in docs:
+            created_at = str(d.get("created_at") or "")
+            raw_text = str(d.get("text") or "")
+            summary_raw = str(d.get("summary") or "")
+
+            # 스레드 본문 내 댓글 시각('• [YYYY-MM-DD HH:MM:SS ...]')까지 스캔하여 최근 활동 일시 추출
+            reply_timestamps = re.findall(r'• \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', raw_text)
+            latest_ts = max([created_at] + reply_timestamps) if (created_at or reply_timestamps) else ""
+            latest_date = latest_ts[:10] if len(latest_ts) >= 10 else ""
+
+            if not latest_date or latest_date < start_date:
+                continue
+            if end_date and latest_date > end_date:
+                continue
+
+            # 반복적인 일일 대시보드 상시 점검(댓글 0건)은 최대 1건만 대표로 남기고 실제 엔지니어링 작업을 우선 노출
+            is_routine_check = "점검 항목" in summary_raw and ("Dashboard" in summary_raw or "점검 결과" in summary_raw)
+            reply_count = int(d.get("reply_count") or 0)
+            if is_routine_check and reply_count == 0:
+                if daily_check_count >= 1:
+                    continue
+                daily_check_count += 1
+
+            full_clean = self.clean_slack_text(raw_text)
+            summary_clean = self.clean_slack_text(summary_raw)
+
+            # 해당 기간(start_date 이후)에 작성된 댓글 블록만 우선 발췌
+            recent_reply_blocks: List[str] = []
+            if "--- 스레드 댓글" in full_clean:
+                replies_part = full_clean.split("--- 스레드 댓글", 1)[1]
+                blocks = re.split(r'(?=• \[\d{4}-\d{2}-\d{2})', replies_part)
+                for b in blocks:
+                    b_s = b.strip()
+                    m_dt = re.match(r'^• \[(\d{4}-\d{2}-\d{2})', b_s)
+                    if m_dt and m_dt.group(1) >= start_date:
+                        # 단순 Jira 상태 자동 업데이트 로그('Update. issue_...')보다 사람이 작성한 댓글이나 핵심 티켓 정보 우대
+                        recent_reply_blocks.append(b_s)
+
+            if recent_reply_blocks:
+                human_blocks = [b for b in recent_reply_blocks if "Update. `issue_" not in b]
+                chosen_blocks = human_blocks[-4:] if human_blocks else recent_reply_blocks[-3:]
+                matched_excerpt = "\n".join(chosen_blocks)[:1200]
+            else:
+                matched_excerpt = full_clean[:800]
+
+            # 중요도 가산점 (BDP 티켓 언급, 댓글 논의 활발, 완료/공지/취약점/작업 키워드)
+            priority_score = 0.0
+            if re.search(r'BDP-\d{5,6}', full_clean, re.I):
+                priority_score += 2.0
+            if any(k in full_clean for k in ["[공지]", "[완료]", "취약점", "업그레이드", "배포", "작업계획서", "정리", "생성", "변경", "패치"]):
+                priority_score += 1.5
+            if is_routine_check:
+                priority_score -= 2.0
+            priority_score += min(1.5, reply_count * 0.15)
+
+            ch = d.get("channel", "unknown")
+            candidates.append({
+                "id": d.get("id"),
+                "source_type": "firestore",
+                "project": proj,
+                "channel": ch,
+                "author": d.get("author", "담당자"),
+                "date": latest_date,
+                "created_at": latest_ts,
+                "root_date": created_at[:10] if len(created_at) >= 10 else created_at,
+                "reply_count": reply_count,
+                "title": f"[Slack #{ch}] {summary_clean[:78]}",
+                "summary": summary_clean,
+                "matched_excerpt": matched_excerpt,
+                "content": (full_clean[:1000] + "\n" + matched_excerpt)[:2500] if matched_excerpt not in full_clean[:1000] else full_clean[:2500],
+                "score": round(priority_score, 2),
+                "_sort_key": (latest_date, round(priority_score, 2), latest_ts),
+            })
+
+        candidates.sort(key=lambda x: x["_sort_key"], reverse=True)
+        results = []
+        seen_titles = set()
+        for c in candidates:
+            c.pop("_sort_key", None)
+            dedup = c["summary"][:55]
+            if dedup in seen_titles:
+                continue
+            seen_titles.add(dedup)
+            results.append(c)
+            if len(results) >= limit:
+                break
+
+        return results

@@ -2,9 +2,13 @@
 .env
 .env.*
 !.env.example
+**/.env
+**/.env.*
+!**/.env.example
 
 # Python cache & virtual environments
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
 .venv/
@@ -13,8 +17,14 @@ env/
 
 # Runtime generated files & session data
 backend/generated_docs/*.xlsx
+main_agent_service/backend/generated_docs/*.xlsx
+**/generated_docs/*.xlsx
 data/sessions.json
 data/chat_sessions.json
+data/server_ai_config.json
+main_agent_service/data/sessions.json
+main_agent_service/data/chat_sessions.json
+main_agent_service/data/server_ai_config.json
 
 # OS / IDE files
 .DS_Store

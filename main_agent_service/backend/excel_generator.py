@@ -32,15 +32,36 @@ def _visual_text_width(text: str) -> float:
     return width
 
 
+def _normalize_cell_text(val: Any) -> str:
+    """
+    셀에 입력될 텍스트에서 LLM JSON 이중 이스케이프(\\n, \\r\\n, \\t)나 HTML 줄바꿈(<br>)을
+    실제 엑셀 줄바꿈 문자(\n, ASCII 10)로 완벽하게 변환합니다.
+    """
+    if val is None:
+        return ""
+    if isinstance(val, list):
+        text = "\n".join(str(x).strip() for x in val if str(x).strip())
+    else:
+        text = str(val)
+
+    # 이중 이스케이프된 \\r\\n, \\n, \\r 및 HTML <br> 태그를 실제 개행 문자(\n)로 치환
+    while "\\r\\n" in text or "\\n" in text or "\\r" in text:
+        text = text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
+    text = text.replace("\\t", "    ")
+    text = text.replace("<br/>", "\n").replace("<br>", "\n").replace("<BR>", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip()
+
+
 def _estimate_visual_lines(text: str, usable_col_width: float) -> int:
     """
     셀(또는 병합된 셀 영역)의 유효 가로 폭(usable_col_width)과 줄바꿈(\n),
     그리고 단어 단위 줄바꿈(Word Wrap) 여백(0.88 계수)을 고려하여
     실제 엑셀 화면에 표시될 총 줄(Line) 수를 정밀 계산합니다.
     """
-    if not text:
+    normalized = _normalize_cell_text(text)
+    if not normalized:
         return 1
-    normalized = str(text).replace("\r\n", "\n").replace("\r", "\n")
     paragraphs = normalized.split("\n")
     total_lines = 0
     # 긴 영문 경로(gs://..., 인스턴스명 등)의 단어 단위 줄바꿈(Word-wrap)으로 인한 조기 개행 반영
@@ -57,11 +78,15 @@ def _estimate_visual_lines(text: str, usable_col_width: float) -> int:
     return max(1, total_lines)
 
 
-def _ensure_wrap_and_alignment(cell, force_left_if_multiline: bool = False) -> None:
+def _ensure_wrap_and_alignment(ws, cell_addr: str, force_left_if_multiline: bool = False) -> None:
     """
-    원본 셀의 서식을 유지하면서 자동 줄바꿈(wrap_text=True)을 보장하고,
-    멀티라인 본문 셀(A7, B11 등)이 가운데 정렬로 깨지지 않도록 좌측 정렬을 적용합니다.
+    셀 값의 리터럴 \\n을 실제 줄바꿈(\n)으로 정규화하고,
+    원본 셀 및 병합된 전체 셀 영역에 자동 줄바꿈(wrap_text=True)과 정렬을 일관되게 적용합니다.
     """
+    cell = ws[cell_addr]
+    if cell.value is not None:
+        cell.value = _normalize_cell_text(cell.value)
+
     prev_align = cell.alignment
     val_str = str(cell.value or "")
     is_multiline = "\n" in val_str or len(val_str) > 45
@@ -71,11 +96,20 @@ def _ensure_wrap_and_alignment(cell, force_left_if_multiline: bool = False) -> N
         horiz = "left"
 
     vert = (prev_align.vertical if prev_align and prev_align.vertical else "center")
-    cell.alignment = openpyxl.styles.Alignment(
+    new_align = openpyxl.styles.Alignment(
         horizontal=horiz,
         vertical=vert,
         wrap_text=True,
     )
+    cell.alignment = new_align
+
+    # 병합된 셀(Merged Cell)인 경우 병합 범위 내 모든 하위 셀에도 동일하게 wrap_text=True 적용
+    for merged_range in ws.merged_cells.ranges:
+        if cell.coordinate in merged_range:
+            for row in ws[merged_range.coord]:
+                for m_cell in row:
+                    m_cell.alignment = copy(new_align)
+            break
 
 
 def _auto_adjust_workplan_row_heights(ws) -> None:
@@ -116,8 +150,8 @@ def _auto_adjust_workplan_row_heights(ws) -> None:
     for row_idx, cell_configs, min_h, line_h, pad_h in row_specs:
         max_lines_in_row = 1
         for cell_addr, usable_w, force_left in cell_configs:
+            _ensure_wrap_and_alignment(ws, cell_addr, force_left_if_multiline=force_left)
             cell = ws[cell_addr]
-            _ensure_wrap_and_alignment(cell, force_left_if_multiline=force_left)
             lines = _estimate_visual_lines(str(cell.value or ""), usable_w)
             if lines > max_lines_in_row:
                 max_lines_in_row = lines
@@ -143,7 +177,7 @@ def generate_work_plan_from_template(plan_data: Dict[str, Any]) -> str:
         now = datetime.datetime.now()
         today_str = now.strftime("%Y%m%d")
         time_str = now.strftime("%H%M%S")
-        target_name = plan_data.get("target_name", "인프라작업")
+        target_name = _normalize_cell_text(plan_data.get("target_name", "인프라작업"))
         clean_target = "".join(c for c in target_name if c.isalnum() or c in "-_") or "인프라작업"
         filename = f"작업계획서_{today_str}_{clean_target}_{time_str}.xlsx"
         filepath = os.path.join(GENERATED_DIR, filename)
@@ -154,11 +188,11 @@ def generate_work_plan_from_template(plan_data: Dict[str, Any]) -> str:
             counter += 1
 
         # 1. 요청 개요 영역
-        ticket_id = plan_data.get("ticket_id", "BDP - 발급예정")
-        requester = plan_data.get("requester", "요청자 (삼성전자)")
-        assignee = plan_data.get("assignee", "운영 담당자 (클라우드운영)")
-        title = plan_data.get("title", f"{target_name} 작업계획서")
-        impact = plan_data.get("impact", "영향 범위 : 무중단(None) / 복구 방안 : 즉시 롤백 스크립트 실행")
+        ticket_id = _normalize_cell_text(plan_data.get("ticket_id", "BDP - 발급예정"))
+        requester = _normalize_cell_text(plan_data.get("requester", "요청자 (삼성전자)"))
+        assignee = _normalize_cell_text(plan_data.get("assignee", "운영 담당자 (클라우드운영)"))
+        title = _normalize_cell_text(plan_data.get("title", f"{target_name} 작업계획서"))
+        impact = _normalize_cell_text(plan_data.get("impact", "영향 범위 : 무중단(None) / 복구 방안 : 즉시 롤백 스크립트 실행"))
 
         ws["B2"] = ticket_id
         ws["B3"] = requester
@@ -167,17 +201,17 @@ def generate_work_plan_from_template(plan_data: Dict[str, Any]) -> str:
         ws["B5"] = impact
 
         # 2. 요청 내용 상세
-        request_detail = plan_data.get("request_detail", f"{title}에 대한 표준 작업 신청 건입니다.")
+        request_detail = _normalize_cell_text(plan_data.get("request_detail", f"{title}에 대한 표준 작업 신청 건입니다."))
         ws["A7"] = request_detail
 
         # 3. 작업 계획 영역
-        env_cloud = plan_data.get("env_cloud", "GCP")
-        project_account = plan_data.get("project_account", target_name)
-        work_target = plan_data.get("work_target", "IAM / 인프라")
-        work_time = plan_data.get("work_time", (now + datetime.timedelta(days=1)).strftime("%Y/%m/%d 14:00 ~"))
-        pre_work = plan_data.get("pre_work", "1. 현재 상태 및 기존 구성원/설정 백업 조회")
-        work_steps = plan_data.get("work_steps", "1. 본 작업 실행\n2. 상태 반영 검증")
-        rollback_plan = plan_data.get("rollback_plan", "1. 비정상 발생 시 즉시 원복 명령어 실행")
+        env_cloud = _normalize_cell_text(plan_data.get("env_cloud", "GCP"))
+        project_account = _normalize_cell_text(plan_data.get("project_account", target_name))
+        work_target = _normalize_cell_text(plan_data.get("work_target", "IAM / 인프라"))
+        work_time = _normalize_cell_text(plan_data.get("work_time", (now + datetime.timedelta(days=1)).strftime("%Y/%m/%d 14:00 ~")))
+        pre_work = _normalize_cell_text(plan_data.get("pre_work", "1. 현재 상태 및 기존 구성원/설정 백업 조회"))
+        work_steps = _normalize_cell_text(plan_data.get("work_steps", "1. 본 작업 실행\n2. 상태 반영 검증"))
+        rollback_plan = _normalize_cell_text(plan_data.get("rollback_plan", "1. 비정상 발생 시 즉시 원복 명령어 실행"))
 
         ws["B9"] = env_cloud
         ws["D9"] = project_account

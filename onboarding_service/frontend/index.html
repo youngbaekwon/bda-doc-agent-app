@@ -1,0 +1,1480 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BDA 신규 인력 온보딩 포털 (DQA · DHS · SCOUTER)</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React 18 & ReactDOM -->
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <!-- Babel for JSX -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Pretendard:wght@300;400;500;600;700&display=swap');
+    body {
+      font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #F1F5F9;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #CBD5E1;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900 antialiased h-screen flex flex-col overflow-hidden">
+
+  <div id="root" class="h-full flex flex-col"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    const ONBOARDING_SESSION_KEY = "BDA_ONBOARDING_SESSION_ID";
+
+    const PROJECT_TABS = [
+      {
+        id: "DQA",
+        badge: "🟦 DQA",
+        title: "DQA (Device Quality Analytics)",
+        subtitle: "MX 단말 시장 품질 로그 수집·가공(CL/Regular)·분석 플랫폼",
+        activeCls: "bg-blue-600 text-white border-blue-600 shadow-md shadow-blue-500/20",
+      },
+      {
+        id: "DHS",
+        badge: "🟩 DHS",
+        title: "DHS (Data Hub Service)",
+        subtitle: "빅데이터 분석 데이터 허브 · 카탈로그 · 메타데이터 서비스",
+        activeCls: "bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-500/20",
+      },
+      {
+        id: "SCOUTER",
+        badge: "🟪 SCOUTER",
+        title: "SCOUTER (DIR / Data Intelligence)",
+        subtitle: "데이터 인텔리전스 라우팅 및 글로벌 모니터링 (dir.samsungdm.com)",
+        activeCls: "bg-violet-600 text-white border-violet-600 shadow-md shadow-violet-500/20",
+      },
+      {
+        id: "COMMON",
+        badge: "🧭 공통 온보딩",
+        title: "Day-1 환경 세팅 & 운영/배포 수칙",
+        subtitle: "삼성전자 AD · VDI(SBC) · IT4U 방화벽 · GCP 계정 · Jira 티켓 원칙",
+        activeCls: "bg-slate-800 text-white border-slate-800 shadow-md",
+      },
+    ];
+
+    const QUICK_QUESTIONS_BY_TAB = {
+      DQA: [
+        "🎓 DQA 과제 전반 온보딩 브리핑 (아키텍처, GCP 프로젝트, Gateway, IAM, 슬랙, 모니터링) 해줘",
+        "🏗️ DQA 아키텍처와 4대 GCP 프로젝트(Host/Service/Ingest/Data) 및 CL/Regular 파이프라인 설명해줘",
+        "🔍 DQA TA 일일 모니터링 항목, 장애시 점검 항목 및 DE 주요 이슈 처리 가이드 알려줘",
+        "🔐 DQA 환경별 Gateway 접속 IP(2022 포트), IAM 그룹 및 필수 슬랙 채널 정리해줘",
+        "❓ PRD Grafana에서 DEV BigQuery(dqa_service_logs) 교차 프로젝트 접근이 가능한지 알려줘",
+      ],
+      DHS: [
+        "🎓 DHS 과제 전반 온보딩 브리핑 (아키텍처, GCP 프로젝트, 서버/CloudSQL, SLO/모니터링, 인수인계) 해줘",
+        "🏗️ DHS 아키텍처, GCP 프로젝트 구성 및 주요 GCE 게이트웨이/배포 서버와 Cloud SQL 현황 알려줘",
+        "🔍 DHS SLO/SLI 가용성 기준(99.9%, p95 1,000ms) 및 Grafana(DIR-alert) 알람 정책 알려줘",
+        "🔐 DHS, SCOUTER 그룹 및 유저 리스트와 DHS 운영 인수인계 핵심 사항 정리해줘",
+      ],
+      SCOUTER: [
+        "🎓 SCOUTER 과제 전반 온보딩 브리핑 (아키텍처, GCP 프로젝트, Jenkins, SLO/관제, 장애 점검) 해줘",
+        "🏗️ SCOUTER 아키텍처, GCP 프로젝트 구성, Jenkins 배포 서버 설정 및 Cloud SQL 현황 알려줘",
+        "🔍 SCOUTER 장애시 점검 항목(Health Check), SLO/SLI 기준 및 Grafana·Niffler 이중 관제 알려줘",
+        "🔐 SCOUTER IAM 권한 그룹(scouter-gr-admin 등) 및 주요 슬랙 채널 알려줘",
+      ],
+      COMMON: [
+        "🎓 신규 투입 인력 종합 온보딩 가이드 (DQA, DHS, SCOUTER 비교 및 Day-1 환경 세팅) 브리핑해줘",
+        "🧭 Day-1 삼성전자 환경 세팅 순서(AD, RBS, SBC VDI, IT4U 방화벽, GCP 계정) 상세히 알려줘",
+        "📌 운영계/개발계 Jira 티켓 결재 원칙, 2인 1조 배포 수칙 및 cloit 라벨 규칙 알려줘",
+        "🏷️ GCP 리소스 네이밍 규칙(Resource Naming Convention) 구조와 예시 알려줘",
+      ],
+    };
+
+    function getInitialSessionId() {
+      try {
+        const saved = localStorage.getItem(ONBOARDING_SESSION_KEY);
+        if (saved) return saved;
+      } catch (e) {}
+      const sid = "onboard_" + Math.random().toString(36).substr(2, 9);
+      try {
+        localStorage.setItem(ONBOARDING_SESSION_KEY, sid);
+      } catch (e) {}
+      return sid;
+    }
+
+    // 인라인 마크다운(굵게, 인라인코드, 중첩 대괄호 포함 링크, 셀 내부 줄바꿈)을 깔끔한 React UI 요소로 변환 (.md 및 \n 기호 완전 제거)
+    function renderInlineFormatted(rawText, isDarkBubble = false) {
+      if (!rawText) return null;
+      const cleaned = String(rawText)
+        .replace(/\\\|/g, "|")
+        .replace(/\\([.*_`~+\-#!:/<>])/g, "$1")
+        .replace(/<(https?:\/\/[^>\s]+)>/g, "$1")
+        .replace(/==([^=\n]+)==/g, "$1")
+        .replace(
+          /!\[([^\]]*)\]\((?:https?:\/\/docs\.opsman\.kr)?\/api\/attachments\.redirect\?id=([a-fA-F0-9-]+)\)/g,
+          "![$1](/api/onboarding/attachment/$2)"
+        )
+        .replace(/^(?:\\n|\\|<br\s*\/?>|\s)+$/gi, "");
+
+      if (!cleaned) return null;
+
+      // 셀 내부 또는 문장 내부의 리터럴 '\n' 및 '<br>'을 실제 줄바꿈(<br />)으로 렌더링
+      const subLines = cleaned
+        .split(/(?:\\n|<br\s*\/?>)+/gi)
+        .map((s) => s.trim())
+        .filter((s) => s && s !== "\\");
+
+      if (subLines.length === 0) return null;
+
+      // 링크 제목 내부에 대괄호([[SA] 제목], [2025-05-12 [BDP-164240] ...])나 괄호가 포함된 마크다운 링크까지 정확히 매칭
+      const tokenRegex = /(!\[[^\]]*\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`|\[(?:[^\[\]]|\[[^\]]*\])+\]\((?:https?:\/\/[^\s)]+|\/[^\s)]+)\)|https?:\/\/[^\s)<]+)/g;
+
+      const renderSingleSegment = (segText, segKeyPrefix) => {
+        const parts = segText.split(tokenRegex);
+        return parts.map((part, idx) => {
+          if (!part) return null;
+          const key = `${segKeyPrefix}-${idx}`;
+          const imgMatch = part.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+          if (imgMatch) {
+            const altText = imgMatch[1] || "Outline 아키텍처/본문 이미지";
+            let imgSrc = imgMatch[2];
+            const attachMatch = imgSrc.match(/\/api\/attachments\.redirect\?id=([a-fA-F0-9-]+)/);
+            if (attachMatch) {
+              imgSrc = `/api/onboarding/attachment/${attachMatch[1]}`;
+            }
+            return (
+              <div key={key} class="my-3">
+                <a
+                  href={imgSrc}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="클릭하면 원본 크기로 새 창에서 봅니다"
+                  class="block bg-white p-2 rounded-xl border border-slate-200 shadow-sm hover:border-indigo-400 transition"
+                >
+                  <img
+                    src={imgSrc}
+                    alt={altText}
+                    class="max-w-full max-h-[520px] w-auto h-auto mx-auto rounded-lg object-contain"
+                  />
+                  <span class="block text-center text-[11px] text-slate-500 mt-1.5">
+                    🔍 {altText} (클릭 시 원본 확대 보기 ↗)
+                  </span>
+                </a>
+              </div>
+            );
+          }
+          if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+            const inner = part.slice(2, -2);
+            return (
+              <strong
+                key={key}
+                class={isDarkBubble ? "font-bold text-white underline decoration-indigo-300/60" : "font-bold text-slate-900"}
+              >
+                {inner}
+              </strong>
+            );
+          }
+          if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+            const inner = part.slice(1, -1);
+            return (
+              <code
+                key={key}
+                class={
+                  isDarkBubble
+                    ? "px-1.5 py-0.5 mx-0.5 bg-indigo-900/80 text-indigo-100 rounded font-mono text-[11px]"
+                    : "px-1.5 py-0.5 mx-0.5 bg-slate-100 text-indigo-700 rounded-md font-mono text-[11px] border border-slate-200/80"
+                }
+              >
+                {inner}
+              </code>
+            );
+          }
+          const linkMatch = part.match(/^\[((?:[^\[\]]|\[[^\]]*\])+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)$/);
+          if (linkMatch) {
+            const label = linkMatch[1].replace(/\*\*/g, "").replace(/\\([\[\]()])/g, "$1");
+            const href = linkMatch[2].startsWith("/") ? `https://docs.opsman.kr${linkMatch[2]}` : linkMatch[2];
+            return (
+              <a
+                key={key}
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                class={
+                  isDarkBubble
+                    ? "underline text-indigo-100 hover:text-white font-semibold"
+                    : "inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 hover:underline font-semibold"
+                }
+              >
+                <span>{label}</span>
+                <span class="text-[10px]">↗</span>
+              </a>
+            );
+          }
+          if (/^https?:\/\/[^\s)<]+$/.test(part)) {
+            return (
+              <a
+                key={key}
+                href={part}
+                target="_blank"
+                rel="noopener noreferrer"
+                class={
+                  isDarkBubble
+                    ? "underline text-indigo-100 hover:text-white break-all"
+                    : "text-blue-600 hover:text-blue-800 hover:underline break-all font-medium"
+                }
+              >
+                {part} ↗
+              </a>
+            );
+          }
+          return (
+            <React.Fragment key={key}>
+              {part.replace(/\*\*/g, "").replace(/\\([.\[\]()*_`~+\-#!:/<>])/g, "$1").replace(/\\n/g, " ")}
+            </React.Fragment>
+          );
+        });
+      };
+
+      if (subLines.length === 1) {
+        return renderSingleSegment(subLines[0], "seg0");
+      }
+
+      return subLines.map((sub, sIdx) => (
+        <React.Fragment key={`sub-${sIdx}`}>
+          {sIdx > 0 && <br />}
+          {renderSingleSegment(sub, `seg${sIdx}`)}
+        </React.Fragment>
+      ));
+    }
+
+    // 블록 단위 마크다운(헤더, 표, 코드블록, 콜아웃, 리스트)을 가독성 높은 카드/테이블 UI로 렌더링
+    function FormattedContent({ text, isDarkBubble = false }) {
+      if (!text) return null;
+      // 표(| ... |)가 아닌 일반 줄에 포함된 리터럴 '\n' 및 이어붙은 마크다운 링크 ')[...'를 줄바꿈으로 전개하고 단독 '\n' 줄을 제거
+      const rawLines = String(text).replace(/\r\n/g, "\n").split("\n");
+      const lines = [];
+      for (const rl of rawLines) {
+        const t = rl.trim();
+        if (!t || /^(?:\\n|\\|<br\s*\/?>)+$/i.test(t)) {
+          continue;
+        }
+        if (t.startsWith("|") && t.endsWith("|")) {
+          lines.push(rl);
+        } else {
+          let workLine = rl;
+          if (/\((?:https?:\/\/[^\s)]+|\/[^\s)]+)\)\s*\[/.test(workLine)) {
+            workLine = workLine.replace(/(\((?:https?:\/\/[^\s)]+|\/[^\s)]+)\))\s*(?=\[)/g, "$1\n- ");
+            if (workLine.trimStart().startsWith("[")) {
+              workLine = "- " + workLine.trimStart();
+            }
+          }
+          const splitSub = workLine.split(/(?:\n|\\n)+/g);
+          for (const sl of splitSub) {
+            const st = sl.trim();
+            if (st && !/^(?:\\n|\\|<br\s*\/?>)+$/i.test(st)) {
+              lines.push(sl);
+            }
+          }
+        }
+      }
+
+      const elements = [];
+      let i = 0;
+
+      while (i < lines.length) {
+        const line = lines[i];
+        const trimmed = line.trim();
+
+        // 빈 줄 또는 단독 이스케이프 기호 무시
+        if (!trimmed || trimmed === "\\" || trimmed === "\\n") {
+          i++;
+          continue;
+        }
+
+        // 1. 코드 블록 (``` ... ```)
+        if (trimmed.startsWith("```")) {
+          const codeLines = [];
+          i++;
+          while (i < lines.length && !lines[i].trim().startsWith("```")) {
+            codeLines.append ? codeLines.append(lines[i]) : codeLines.push(lines[i]);
+            i++;
+          }
+          if (i < lines.length) i++;
+          elements.push(
+            <pre
+              key={`code-${i}`}
+              class="my-2.5 p-3.5 bg-slate-900 text-slate-100 rounded-xl font-mono text-[11px] overflow-x-auto leading-relaxed border border-slate-700 shadow-inner whitespace-pre-wrap"
+            >
+              {codeLines.join("\n")}
+            </pre>
+          );
+          continue;
+        }
+
+        // 2. 마크다운 표 (| col1 | col2 |)
+        if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.split("|").length >= 3) {
+          const tableLines = [];
+          while (
+            i < lines.length &&
+            lines[i].trim().startsWith("|") &&
+            lines[i].trim().endsWith("|")
+          ) {
+            tableLines.push(lines[i].trim());
+            i++;
+          }
+          if (tableLines.length >= 2) {
+            const parseRow = (rStr) =>
+              rStr
+                .slice(1, -1)
+                .split(/(?<!\\)\|/)
+                .map((c) => c.replace(/\\\|/g, "|").trim());
+            const headerCells = parseRow(tableLines[0]);
+            const isSep = (rStr) => /^[\s|:-]+$/.test(rStr.replace(/\|/g, ""));
+            const bodyStartIdx = isSep(tableLines[1]) ? 2 : 1;
+            const bodyRows = tableLines.slice(bodyStartIdx).filter((r) => !isSep(r)).map(parseRow);
+
+            elements.push(
+              <div key={`tbl-${i}`} class="my-3 overflow-x-auto rounded-xl border border-slate-200 shadow-sm">
+                <table class="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr class="bg-slate-100 text-slate-800 border-b border-slate-200">
+                      {headerCells.map((h, cIdx) => (
+                        <th key={cIdx} class="py-2 px-3 font-bold">
+                          {renderInlineFormatted(h)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-200 bg-white">
+                    {bodyRows.map((row, rIdx) => (
+                      <tr key={rIdx} class="hover:bg-slate-50/80">
+                        {row.map((cell, cIdx) => (
+                          <td key={cIdx} class="py-2 px-3 text-slate-700 align-top leading-relaxed">
+                            {renderInlineFormatted(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+            continue;
+          }
+        }
+
+        // 3. 구분선 (---, ***)
+        if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+          elements.push(<hr key={`hr-${i}`} class="my-3 border-slate-200" />);
+          i++;
+          continue;
+        }
+
+        // 4. 제목 (#, ##, ###, ####)
+        const headingMatch = trimmed.match(/^(#{1,5})\s+(.+)$/);
+        if (headingMatch) {
+          const level = headingMatch[1].length;
+          const hText = headingMatch[2].replace(/\*\*/g, "").trim();
+          if (level <= 2) {
+            elements.push(
+              <div
+                key={`h-${i}`}
+                class="mt-4 mb-2 px-3.5 py-2 bg-indigo-50/90 border-l-4 border-indigo-600 rounded-r-xl font-bold text-slate-900 text-xs sm:text-sm"
+              >
+                {renderInlineFormatted(hText)}
+              </div>
+            );
+          } else if (level === 3) {
+            elements.push(
+              <div
+                key={`h-${i}`}
+                class="mt-3.5 mb-1.5 px-3 py-1.5 bg-slate-100 border-l-4 border-slate-600 rounded-r-lg font-bold text-slate-800 text-xs"
+              >
+                {renderInlineFormatted(hText)}
+              </div>
+            );
+          } else {
+            elements.push(
+              <div key={`h-${i}`} class="mt-2.5 mb-1 font-bold text-indigo-950 text-xs flex items-center gap-1.5">
+                <span class="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0"></span>
+                <span>{renderInlineFormatted(hText)}</span>
+              </div>
+            );
+          }
+          i++;
+          continue;
+        }
+
+        // 5. 인용문 / 콜아웃 (> ...)
+        if (trimmed.startsWith(">")) {
+          const quoteLines = [];
+          while (i < lines.length && lines[i].trim().startsWith(">")) {
+            quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
+            i++;
+          }
+          elements.push(
+            <div
+              key={`q-${i}`}
+              class="my-2 px-3.5 py-2.5 bg-amber-50/80 border-l-4 border-amber-400 rounded-r-xl text-slate-700 text-xs space-y-1 leading-relaxed"
+            >
+              {quoteLines.map((ql, qIdx) => (
+                <div key={qIdx}>{renderInlineFormatted(ql)}</div>
+              ))}
+            </div>
+          );
+          continue;
+        }
+
+        // 6. 불릿 리스트 (-, *, •)
+        const bulletMatch = trimmed.match(/^([-*•])\s+(.+)$/);
+        if (bulletMatch) {
+          elements.push(
+            <div key={`ul-${i}`} class="flex items-start gap-2 my-1 pl-1">
+              <span class={isDarkBubble ? "text-indigo-200 font-bold shrink-0" : "text-indigo-600 font-bold shrink-0"}>
+                •
+              </span>
+              <div class={isDarkBubble ? "flex-1 text-white leading-relaxed" : "flex-1 text-slate-700 leading-relaxed"}>
+                {renderInlineFormatted(bulletMatch[2], isDarkBubble)}
+              </div>
+            </div>
+          );
+          i++;
+          continue;
+        }
+
+        // 7. 번호 리스트 (1. 2. ...)
+        const numMatch = trimmed.match(/^(\d+)[.)]\s+(.+)$/);
+        if (numMatch) {
+          elements.push(
+            <div key={`ol-${i}`} class="flex items-start gap-2 my-1.5 pl-0.5">
+              <span
+                class={
+                  isDarkBubble
+                    ? "px-1.5 py-0.2 rounded bg-indigo-500 text-white font-bold text-[10px] shrink-0 mt-0.5"
+                    : "px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 font-bold text-[10px] shrink-0 mt-0.5"
+                }
+              >
+                {numMatch[1]}
+              </span>
+              <div class={isDarkBubble ? "flex-1 text-white leading-relaxed" : "flex-1 text-slate-700 leading-relaxed"}>
+                {renderInlineFormatted(numMatch[2], isDarkBubble)}
+              </div>
+            </div>
+          );
+          i++;
+          continue;
+        }
+
+        // 8. 일반 문단
+        elements.push(
+          <p
+            key={`p-${i}`}
+            class={isDarkBubble ? "my-1 leading-relaxed text-white" : "my-1.5 leading-relaxed text-slate-700"}
+          >
+            {renderInlineFormatted(trimmed, isDarkBubble)}
+          </p>
+        );
+        i++;
+      }
+
+      return <div class="space-y-1">{elements}</div>;
+    }
+
+    function createInitialBotMessage() {
+      return {
+        id: 1,
+        sender: "bot",
+        text: "안녕하세요! 좌측 화면에 **DQA · DHS · SCOUTER · 공통 온보딩 상세 안내서(아키텍처, 데이터 파이프라인, 인프라 접속, 일일 운영 및 장애 대응 매뉴얼)**가 정리되어 있습니다.\n\n안내서를 읽으시면서 추가로 궁금한 점이 있으실 때 편하게 질문해 주세요!",
+        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        references: [],
+        firestore_references: [],
+      };
+    }
+
+    function OnboardingApp() {
+      const [activeTab, setActiveTab] = useState("DQA");
+      const [onboardingData, setOnboardingData] = useState(null);
+      const [dataLoading, setDataLoading] = useState(true);
+      const [treeFilter, setTreeFilter] = useState("");
+
+      // 문서 원문 미리보기 상태
+      const [viewingDoc, setViewingDoc] = useState(null);
+      const [viewingDocLoading, setViewingDocLoading] = useState(false);
+
+      // 우측 채팅 상태 및 채팅창 레이아웃 폭 모드 ('normal' | 'wide' | 'collapsed')
+      const [sessionId, setSessionId] = useState(getInitialSessionId);
+      const [messages, setMessages] = useState([createInitialBotMessage()]);
+      const [inputText, setInputText] = useState("");
+      const [chatLoading, setChatLoading] = useState(false);
+      const [chatWidthMode, setChatWidthMode] = useState("normal");
+
+      const chatContainerRef = useRef(null);
+      const messagesEndRef = useRef(null);
+      const isNearBottomRef = useRef(true);
+
+      const handleChatScroll = () => {
+        const el = chatContainerRef.current;
+        if (!el) return;
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        isNearBottomRef.current = dist <= 120;
+      };
+
+      useEffect(() => {
+        if (isNearBottomRef.current) {
+          messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        }
+      }, [messages, chatLoading]);
+
+      // 1. 초기 온보딩 데이터 로드
+      const fetchOnboardingData = async () => {
+        setDataLoading(true);
+        try {
+          const res = await fetch("/api/onboarding/data/ALL");
+          if (res.ok) {
+            const data = await res.json();
+            setOnboardingData(data);
+          }
+        } catch (e) {}
+        setDataLoading(false);
+      };
+
+      useEffect(() => {
+        fetchOnboardingData();
+      }, []);
+
+      // ESC 키로 문서 원문 팝업 닫기
+      useEffect(() => {
+        const onKeyDown = (e) => {
+          if (e.key === "Escape") {
+            setViewingDoc(null);
+          }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+      }, []);
+
+      // 2. 문서 본문 미리보기 열기 (어느 스크롤 위치에서 클릭하든 즉시 중앙 모달로 오픈)
+      const handlePreviewDoc = async (doc) => {
+        const matchedCatalogDoc = (onboardingData?.core_documents || []).find((d) => d.id === doc.id);
+        const initialUrl = matchedCatalogDoc?.url || doc.url || `https://docs.opsman.kr/doc/${doc.id}`;
+        const initialSummary = matchedCatalogDoc?.summary || doc.content || doc.summary || "";
+
+        setViewingDoc({
+          id: doc.id,
+          title: doc.title || matchedCatalogDoc?.title || "Outline 문서",
+          url: initialUrl,
+          category_label: doc.category_label || matchedCatalogDoc?.category_label || "Outline 원문",
+          text: initialSummary || "문서 원문을 불러오는 중입니다...",
+        });
+        setViewingDocLoading(true);
+        try {
+          const res = await fetch(`/api/onboarding/document/${encodeURIComponent(doc.id)}`);
+          if (res.ok) {
+            const detail = await res.json();
+            if (detail && detail.text) {
+              setViewingDoc({
+                id: doc.id,
+                title: detail.title || doc.title || matchedCatalogDoc?.title,
+                url: detail.url || initialUrl,
+                category_label: doc.category_label || matchedCatalogDoc?.category_label || "Outline 원문",
+                updated_at: detail.updated_at || "",
+                text: detail.text,
+              });
+            }
+          }
+        } catch (e) {}
+        setViewingDocLoading(false);
+      };
+
+      // 3. 질문 전송
+      const handleSendQuestion = async (overrideText, docOverride) => {
+        const text = (typeof overrideText === "string" ? overrideText : inputText).trim();
+        if (!text || chatLoading) return;
+
+        if (chatWidthMode === "collapsed") {
+          setChatWidthMode("normal");
+        }
+
+        isNearBottomRef.current = true;
+        const targetDoc = docOverride || viewingDoc;
+
+        const userMsg = {
+          id: Date.now(),
+          sender: "user",
+          text,
+          contextBadge: `${activeTab}${targetDoc ? ` · ${targetDoc.title.slice(0, 18)}` : ""}`,
+          time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        };
+
+        setMessages((prev) => [...prev, userMsg]);
+        if (typeof overrideText !== "string") {
+          setInputText("");
+        }
+
+        setChatLoading(true);
+
+        try {
+          const res = await fetch("/api/onboarding/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              session_id: sessionId,
+              message: text,
+              active_project_tab: activeTab,
+              viewing_doc_id: targetDoc ? targetDoc.id : null,
+              viewing_doc_title: targetDoc ? targetDoc.title : null,
+              ai_config: null,
+            }),
+          });
+
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.detail || `응답 오류 (${res.status})`);
+          }
+
+          const data = await res.json();
+          const botMsg = {
+            id: Date.now() + 1,
+            sender: "bot",
+            text: data.reply || "답변을 생성하지 못했습니다.",
+            download_url: data.download_url,
+            filename: data.filename,
+            references: data.references || [],
+            firestore_references: data.firestore_references || [],
+            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          };
+          setMessages((prev) => [...prev, botMsg]);
+        } catch (err) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now() + 2,
+              sender: "bot",
+              text: `⚠️ **일시적인 통신 오류가 발생했습니다.**\n\n${err.message}\n\n잠시 후 다시 시도해 주세요.`,
+              time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+            },
+          ]);
+        } finally {
+          setChatLoading(false);
+        }
+      };
+
+      const handleResetChat = () => {
+        if (chatLoading) return;
+        const newSid = "onboard_" + Math.random().toString(36).substr(2, 9);
+        setSessionId(newSid);
+        try {
+          localStorage.setItem(ONBOARDING_SESSION_KEY, newSid);
+        } catch (e) {}
+        setMessages([createInitialBotMessage()]);
+      };
+
+      const allProfiles = onboardingData?.all_profiles || {};
+      const activeProf = allProfiles[activeTab] || null;
+      const coreDocs = (onboardingData?.core_documents || []).filter((d) => d.project === activeTab);
+      const rawTreeDocs = (onboardingData?.discovered_tree_docs || {})[activeTab] || [];
+      const treeDocs = treeFilter.trim()
+        ? rawTreeDocs.filter(
+            (td) =>
+              (td.title || "").toLowerCase().includes(treeFilter.toLowerCase()) ||
+              (td.path || "").toLowerCase().includes(treeFilter.toLowerCase())
+          )
+        : rawTreeDocs;
+      const recentPlans = (onboardingData?.recent_workplans || {})[activeTab] || [];
+      const quickQuestions = QUICK_QUESTIONS_BY_TAB[activeTab] || QUICK_QUESTIONS_BY_TAB.DQA;
+
+      return (
+        <div class="flex flex-col h-screen w-full overflow-hidden bg-slate-100">
+          {/* Top Navigation Bar */}
+          <header class="bg-slate-900 text-white px-6 py-3 flex items-center justify-between shadow-md shrink-0 z-20">
+            <div class="flex items-center space-x-3">
+              <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-xl font-bold shadow-lg shadow-indigo-500/30">
+                🎓
+              </div>
+              <div>
+                <h1 class="font-bold text-base tracking-tight">BDA 신규 인력 온보딩 포털</h1>
+                <p class="text-xs text-slate-400 mt-0.5">
+                  DQA · DHS · SCOUTER 과제별 아키텍처 · 데이터 파이프라인 · 인프라 · 운영 매뉴얼 안내
+                </p>
+              </div>
+            </div>
+
+            <div class="flex items-center space-x-2.5">
+              {chatWidthMode === "collapsed" && (
+                <button
+                  onClick={() => setChatWidthMode("normal")}
+                  class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-3.5 py-2 rounded-lg font-semibold transition flex items-center space-x-1.5 shadow-sm"
+                >
+                  <span>💬 온보딩 질문 채팅 열기</span>
+                </button>
+              )}
+            </div>
+          </header>
+
+          {/* Main Split Layout: Left Onboarding Dashboard + Right AI Mentor Chat */}
+          <div class="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+            {/* LEFT PANEL: Comprehensive Onboarding Guidebook & Outline Document Reader */}
+            <div class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden border-r border-slate-200 bg-slate-50/70">
+              {/* Project Selector Tabs Bar */}
+              <div class="bg-white px-6 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  {PROJECT_TABS.map((tab) => {
+                    const isActive = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        onClick={() => {
+                          setActiveTab(tab.id);
+                          setViewingDoc(null);
+                        }}
+                        class={`px-4 py-2 rounded-xl border text-xs font-bold transition flex items-center space-x-1.5 ${
+                          isActive
+                            ? tab.activeCls
+                            : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:border-slate-300"
+                        }`}
+                      >
+                        <span>{tab.badge}</span>
+                        <span class="hidden sm:inline font-medium opacity-90">
+                          · {tab.id === "COMMON" ? "Day-1 환경세팅 · 운영수칙" : tab.title.split("(")[0].trim() + " 온보딩 가이드북"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div class="text-[11px] text-slate-500 hidden xl:flex items-center space-x-2">
+                  <span class="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-semibold border border-indigo-100">
+                    📘 과제 전반 상세 설명서 (아키텍처 · 파이프라인 · 인프라 · 운영매뉴얼)
+                  </span>
+                </div>
+              </div>
+
+              {/* Left Guidebook Scrollable Body */}
+              <div class="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
+                {dataLoading && !onboardingData ? (
+                  <div class="py-20 text-center space-y-3">
+                    <div class="w-8 h-8 border-3 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto"></div>
+                    <p class="text-sm font-semibold text-slate-600">
+                      온보딩 안내 데이터를 불러오는 중입니다...
+                    </p>
+                  </div>
+                ) : !activeProf ? (
+                  <div class="p-8 bg-white rounded-2xl border border-slate-200 text-center text-sm text-slate-500">
+                    온보딩 안내 데이터를 불러오지 못했습니다. 잠시 후 새로고침 해주세요.
+                  </div>
+                ) : (
+                  <>
+                    {/* 1. Project Hero Overview Banner */}
+                    <div class="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white rounded-2xl p-6 shadow-md">
+                      <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                        <div class="flex items-center space-x-2.5">
+                          <span class="text-xs font-bold bg-indigo-500/30 text-indigo-200 border border-indigo-400/30 px-3 py-1 rounded-full">
+                            {activeProf.badge}
+                          </span>
+                          <h2 class="text-base sm:text-lg font-bold tracking-tight text-white">
+                            {activeProf.name} — 신규 인력 온보딩 상세 안내서
+                          </h2>
+                        </div>
+                        <span class="text-[11px] bg-white/10 text-slate-200 px-3 py-1 rounded-full">
+                          Outline 과제 전반 위키 문서 통합 해설
+                        </span>
+                      </div>
+                      <p class="text-xs sm:text-sm text-slate-200 leading-relaxed">{activeProf.overview}</p>
+                    </div>
+
+                    {/* 2. Centered Popup Modal for Outline Document Reader (클릭 시 스크롤 위치와 무관하게 화면 중앙에 즉시 표시) */}
+                    {viewingDoc && (
+                      <div
+                        class="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4 sm:p-6"
+                        onClick={() => setViewingDoc(null)}
+                      >
+                        <div
+                          class="bg-white w-full max-w-4xl max-h-[88vh] rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {/* Modal Header */}
+                          <div class="bg-slate-900 text-white px-6 py-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                            <div class="flex items-center space-x-2.5 min-w-0">
+                              <span class="text-[11px] bg-indigo-500 text-white px-2.5 py-0.5 rounded-full font-bold shrink-0">
+                                📖 {viewingDoc.category_label || "Outline 원문"}
+                              </span>
+                              <h3 class="font-bold text-sm sm:text-base text-white truncate">{viewingDoc.title}</h3>
+                              {viewingDoc.updated_at && (
+                                <span class="text-[11px] text-slate-400 shrink-0 hidden sm:inline">
+                                  (최종 수정: {viewingDoc.updated_at})
+                                </span>
+                              )}
+                            </div>
+                            <div class="flex items-center space-x-2 shrink-0">
+                              <button
+                                onClick={() => {
+                                  const targetDoc = viewingDoc;
+                                  setViewingDoc(null);
+                                  handleSendQuestion(
+                                    `"${targetDoc.title}" 문서의 핵심 내용과 실무 주의사항을 자세히 설명해줘`,
+                                    targetDoc
+                                  );
+                                }}
+                                class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded-lg font-semibold transition"
+                              >
+                                💬 이 문서 내용 질문하기
+                              </button>
+                              <a
+                                href={viewingDoc.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                class="text-xs bg-slate-800 hover:bg-slate-700 text-indigo-200 border border-slate-700 px-3 py-1.5 rounded-lg font-medium transition"
+                              >
+                                Outline 원문 새 창 ↗
+                              </a>
+                              <button
+                                onClick={() => setViewingDoc(null)}
+                                class="text-xs bg-slate-700 hover:bg-slate-600 text-white px-3 py-1.5 rounded-lg font-bold transition"
+                              >
+                                ✕ 닫기
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Modal Body */}
+                          <div class="flex-1 overflow-y-auto custom-scrollbar p-6 bg-slate-50/70 text-xs sm:text-sm text-slate-800 leading-relaxed">
+                            {viewingDocLoading ? (
+                              <div class="py-16 text-center space-y-3">
+                                <div class="w-8 h-8 border-3 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto"></div>
+                                <p class="text-xs font-semibold text-slate-500">
+                                  ⏳ Outline 문서 원문 및 다이어그램을 불러오고 있습니다...
+                                </p>
+                              </div>
+                            ) : (
+                              <div class="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-sm">
+                                <FormattedContent text={viewingDoc.text} />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 3. Step-by-Step Onboarding Guidebook Chapters (핵심 설명 섹션) */}
+                    {activeProf.guide_chapters && activeProf.guide_chapters.length > 0 && (
+                      <div class="space-y-4">
+                        <div class="flex items-center justify-between px-1">
+                          <h3 class="font-bold text-slate-900 text-sm flex items-center space-x-2">
+                            <span>📘 [{activeTab}] 핵심 업무 · 아키텍처 · 운영 매뉴얼 상세 설명</span>
+                          </h3>
+                          <span class="text-xs text-slate-500">
+                            신규 투입 인력이 반드시 숙지해야 할 과제 전반 핵심 내용입니다.
+                          </span>
+                        </div>
+
+                        <div class="space-y-4">
+                          {activeProf.guide_chapters.map((ch, cIdx) => (
+                            <div
+                              key={cIdx}
+                              class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4"
+                            >
+                              <div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                                <div class="space-y-1">
+                                  <span class="inline-block text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200/80">
+                                    {ch.badge}
+                                  </span>
+                                  <h4 class="text-sm font-bold text-slate-900 pt-0.5">{ch.title}</h4>
+                                </div>
+                                {ch.doc_id && (
+                                  <button
+                                    onClick={() =>
+                                      handlePreviewDoc({
+                                        id: ch.doc_id,
+                                        title: ch.doc_title || ch.title,
+                                        url: `https://docs.opsman.kr/doc/${ch.doc_id}`,
+                                        category_label: ch.badge,
+                                      })
+                                    }
+                                    class="text-xs bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-300 px-3 py-1.5 rounded-xl font-semibold transition shrink-0"
+                                  >
+                                    📖 관련 Outline 원문 보기 ({ch.doc_title})
+                                  </button>
+                                )}
+                              </div>
+
+                              <p class="text-xs text-slate-600 leading-relaxed bg-slate-50 p-3.5 rounded-xl border border-slate-100">
+                                {ch.description}
+                              </p>
+
+                              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                {(ch.items || []).map((item, iIdx) => (
+                                  <div
+                                    key={iIdx}
+                                    class="p-4 rounded-xl bg-white border border-slate-200/90 shadow-sm space-y-1.5"
+                                  >
+                                    <div class="font-bold text-xs text-indigo-950 flex items-center space-x-1.5">
+                                      <span class="w-2 h-2 rounded-full bg-indigo-600 shrink-0"></span>
+                                      <span>{item.label}</span>
+                                    </div>
+                                    <div class="text-xs text-slate-700 leading-relaxed pl-3.5">
+                                      <FormattedContent text={item.body} />
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 4-A. COMMON Tab Quick Reference Cards */}
+                    {activeTab === "COMMON" && (
+                      <div class="grid grid-cols-1 xl:grid-cols-2 gap-5">
+                        <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+                          <h3 class="font-bold text-slate-800 text-xs flex items-center space-x-1.5">
+                            <span>🧭 Day-1 삼성전자 환경 세팅 요약표 (계정 · VDI · 방화벽)</span>
+                          </h3>
+                          <div class="space-y-2 text-xs text-slate-700">
+                            {(activeProf.setup_checklist || []).map((item, idx) => (
+                              <div key={idx} class="p-3 bg-slate-50 rounded-xl border border-slate-100 leading-relaxed">
+                                {renderInlineFormatted(item)}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+                          <h3 class="font-bold text-slate-800 text-xs flex items-center space-x-1.5">
+                            <span>📌 사내 표준 티켓(Jira) 처리 · 배포 · 네이밍 핵심 수칙</span>
+                          </h3>
+                          <div class="space-y-2 text-xs text-slate-700">
+                            {(activeProf.ticket_and_deploy_rules || []).map((rule, idx) => (
+                              <div
+                                key={idx}
+                                class="p-3 bg-indigo-50/40 rounded-xl border border-indigo-100 leading-relaxed"
+                              >
+                                {renderInlineFormatted(rule)}
+                              </div>
+                            ))}
+                          </div>
+                          {activeProf.contacts && (
+                            <div class="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 space-y-1.5">
+                              <p>
+                                <strong>📞 VDI 연장 담당자:</strong> {activeProf.contacts.vdi_extension}
+                              </p>
+                              <p>
+                                <strong>🔗 필수 운영 포털:</strong> {activeProf.contacts.portal_urls}
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 4-B. Project Reference Tables (DQA / DHS / SCOUTER) */}
+                    {activeTab !== "COMMON" && (
+                      <>
+                        {/* GCP Project Map Table */}
+                        <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+                          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+                            <h3 class="font-bold text-slate-800 text-xs flex items-center space-x-1.5">
+                              <span>☁️ {activeTab} 환경별 GCP 프로젝트 구성표 (DEV / STG / PRD)</span>
+                            </h3>
+                            <span class="text-[11px] text-slate-400">
+                              도메인별 프로젝트 ID 및 환경 분리 현황
+                            </span>
+                          </div>
+                          <div class="overflow-x-auto">
+                            <table class="w-full text-left border-collapse text-xs">
+                              <thead>
+                                <tr class="bg-slate-100 text-slate-700 border-b border-slate-200">
+                                  <th class="py-2.5 px-3 font-semibold rounded-tl-lg">도메인 구분 (역할)</th>
+                                  <th class="py-2.5 px-3 font-semibold">개발계 (DEV)</th>
+                                  <th class="py-2.5 px-3 font-semibold">검증계 (STG)</th>
+                                  <th class="py-2.5 px-3 font-semibold rounded-tr-lg">운영계 (PRD)</th>
+                                </tr>
+                              </thead>
+                              <tbody class="divide-y divide-slate-200">
+                                {(activeProf.gcp_projects || []).map((row, idx) => (
+                                  <tr key={idx} class="hover:bg-slate-50">
+                                    <td class="py-2.5 px-3 font-semibold text-slate-800">{row.domain}</td>
+                                    <td class="py-2.5 px-3 font-mono text-blue-700">{row.dev}</td>
+                                    <td class="py-2.5 px-3 font-mono text-slate-500">{row.stg}</td>
+                                    <td class="py-2.5 px-3 font-mono text-emerald-700 font-bold">{row.prd}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        {/* Infra/Monitoring & IAM/Slack Grid */}
+                        <div class="grid grid-cols-1 xl:grid-cols-2 gap-5">
+                          <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+                            <h3 class="font-bold text-slate-800 text-xs">🖥️ 주요 Gateway · 서버 · DB 인프라 접속 정보</h3>
+                            <div class="space-y-1.5 text-xs text-slate-700">
+                              {(activeProf.gateways_and_infra || []).map((g, idx) => (
+                                <div key={idx} class="p-2.5 bg-slate-50 rounded-xl border border-slate-100 leading-relaxed">
+                                  {renderInlineFormatted(g)}
+                                </div>
+                              ))}
+                            </div>
+
+                            <h3 class="font-bold text-slate-800 text-xs pt-2">🔍 상시 모니터링 · SLO/SLI · 주요 운영 루틴</h3>
+                            <div class="space-y-1.5 text-xs text-slate-700">
+                              {(activeProf.routine_and_ops || []).map((op, idx) => (
+                                <div key={idx} class="p-2.5 bg-emerald-50/40 rounded-xl border border-emerald-100 leading-relaxed">
+                                  {renderInlineFormatted(op)}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+                            <h3 class="font-bold text-slate-800 text-xs">🔐 GCP IAM 권한 그룹 체계</h3>
+                            <div class="space-y-1.5 text-xs text-slate-700">
+                              {(activeProf.iam_groups || []).map((grp, idx) => (
+                                <div key={idx} class="p-2.5 bg-slate-50 rounded-lg border border-slate-100 leading-relaxed">
+                                  {renderInlineFormatted(grp)}
+                                </div>
+                              ))}
+                            </div>
+
+                            <h3 class="font-bold text-slate-800 text-xs pt-2">💬 필수 슬랙(Slack) 채널 & 알람 수신처</h3>
+                            <div class="space-y-1.5 text-xs text-slate-700">
+                              {(activeProf.slack_channels || []).map((ch, idx) => (
+                                <div key={idx} class="p-2.5 bg-amber-50/50 rounded-xl border border-amber-100 leading-relaxed">
+                                  {renderInlineFormatted(ch)}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {/* 5. Core Outline Documents Catalog Across the Project */}
+                    <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+                      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+                        <div>
+                          <h3 class="font-bold text-slate-800 text-xs flex items-center space-x-1.5">
+                            <span>📚 Outline [{activeTab}] 과제 전반 필독 문서 카탈로그 ({coreDocs.length}건)</span>
+                          </h3>
+                          <p class="text-[11px] text-slate-400 mt-0.5">
+                            카드의 '📖 본문 읽기'를 클릭하면 상단 문서 뷰어에서 마크다운 기호 없이 깔끔하게 정리된 원문을 바로 읽을 수 있습니다.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {coreDocs.map((doc, idx) => {
+                          const isSelected = viewingDoc && viewingDoc.id === doc.id;
+                          return (
+                            <div
+                              key={idx}
+                              onClick={() => handlePreviewDoc(doc)}
+                              class={`cursor-pointer p-3.5 rounded-xl border transition flex flex-col justify-between gap-2.5 ${
+                                isSelected
+                                  ? "border-indigo-500 bg-indigo-50/40 shadow-sm"
+                                  : "border-slate-200 bg-slate-50/60 hover:border-indigo-300 hover:bg-white"
+                              }`}
+                            >
+                              <div>
+                                <div class="flex items-center justify-between gap-2 mb-1.5">
+                                  <span class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-semibold">
+                                    {doc.category_label || "과제 문서"}
+                                  </span>
+                                  <div class="flex items-center space-x-1.5" onClick={(e) => e.stopPropagation()}>
+                                    <button
+                                      onClick={() => handlePreviewDoc(doc)}
+                                      class="text-[11px] bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-0.5 rounded-md font-semibold transition"
+                                    >
+                                      📖 본문 읽기
+                                    </button>
+                                    <a
+                                      href={doc.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      class="text-[11px] bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 px-2 py-0.5 rounded-md font-medium transition"
+                                    >
+                                      원문 ↗
+                                    </a>
+                                  </div>
+                                </div>
+                                <div class="font-bold text-slate-800 text-xs block mb-1">
+                                  📄 {doc.title}
+                                </div>
+                                <p class="text-[11px] text-slate-600 leading-relaxed">{doc.summary}</p>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* 6. Full Subtree Documents & Recent Work Plans Reference */}
+                    <div class="grid grid-cols-1 xl:grid-cols-2 gap-5">
+                      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <h3 class="font-bold text-slate-800 text-xs">
+                            📂 Outline [{activeTab}] 폴더 하위 전체 문서 트리 ({rawTreeDocs.length}건)
+                          </h3>
+                          <input
+                            type="text"
+                            value={treeFilter}
+                            onChange={(e) => setTreeFilter(e.target.value)}
+                            placeholder="문서명 필터..."
+                            class="text-xs px-2.5 py-1 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 w-36"
+                          />
+                        </div>
+                        {treeDocs.length === 0 ? (
+                          <p class="text-xs text-slate-400 py-4 text-center">표시할 하위 문서가 없습니다.</p>
+                        ) : (
+                          <div class="max-h-56 overflow-y-auto custom-scrollbar space-y-1 pr-1">
+                            {treeDocs.map((td, idx) => (
+                              <div
+                                key={idx}
+                                onClick={() => handlePreviewDoc(td)}
+                                class="cursor-pointer flex items-center justify-between gap-2 p-2 rounded-lg hover:bg-slate-50 border border-transparent hover:border-slate-200 text-xs transition"
+                              >
+                                <div class="min-w-0 flex-1">
+                                  <span class="font-medium text-slate-700 hover:text-indigo-600 truncate block">
+                                    📄 {td.title}
+                                  </span>
+                                  <span class="text-[10px] text-slate-400 truncate block">{td.path}</span>
+                                </div>
+                                <div class="flex items-center space-x-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    onClick={() => handlePreviewDoc(td)}
+                                    class="text-[10px] text-indigo-700 hover:text-indigo-900 px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 font-semibold"
+                                  >
+                                    📖 본문 읽기
+                                  </button>
+                                  <a
+                                    href={td.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="text-[10px] text-slate-500 hover:text-slate-800 px-1.5 py-0.5 rounded bg-slate-100"
+                                  >
+                                    ↗
+                                  </a>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
+                        <div class="flex items-center justify-between">
+                          <h3 class="font-bold text-slate-800 text-xs">
+                            📋 최근 [{activeTab === "COMMON" ? "주요 과제" : activeTab}] 실제 작업계획서 샘플 ({recentPlans.length}건)
+                          </h3>
+                          <span class="text-[11px] text-slate-400">클릭 시 작업계획서 본문 열람</span>
+                        </div>
+                        {recentPlans.length === 0 ? (
+                          <p class="text-xs text-slate-400 py-4 text-center">
+                            과제 탭(DQA / DHS / SCOUTER)을 선택하시면 해당 과제의 최근 실제 작업계획서 샘플이 표시됩니다.
+                          </p>
+                        ) : (
+                          <div class="space-y-2">
+                            {recentPlans.map((wp, idx) => (
+                              <div
+                                key={idx}
+                                onClick={() => handlePreviewDoc(wp)}
+                                class="cursor-pointer p-2.5 rounded-xl bg-amber-50/50 hover:bg-amber-50 border border-amber-200/70 flex items-center justify-between gap-2 text-xs transition"
+                              >
+                                <span class="truncate flex-1 text-slate-700 font-medium">
+                                  📌 <span class="font-mono font-bold text-amber-800">[{wp.date}] [{wp.ticket_id}]</span>{" "}
+                                  {wp.title}
+                                </span>
+                                <div class="flex items-center space-x-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    onClick={() => handlePreviewDoc(wp)}
+                                    class="text-[10px] bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded font-semibold"
+                                  >
+                                    📖 본문 읽기
+                                  </button>
+                                  <a
+                                    href={wp.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="text-[10px] text-amber-800 px-1.5 py-0.5"
+                                  >
+                                    ↗
+                                  </a>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* RIGHT PANEL: AI Onboarding Helper Chat */}
+            {chatWidthMode !== "collapsed" && (
+              <aside
+                class={`${
+                  chatWidthMode === "wide"
+                    ? "w-full md:w-[560px] xl:w-[680px]"
+                    : "w-full md:w-[420px] xl:w-[460px]"
+                } shrink-0 bg-white flex flex-col min-h-0 shadow-xl z-10 transition-all duration-200`}
+              >
+                {/* Chat Header */}
+                <div class="px-4 py-3 bg-slate-900 text-white border-b border-slate-800 flex items-center justify-between shrink-0 gap-2">
+                  <div class="min-w-0">
+                    <div class="flex items-center space-x-2">
+                      <span class="text-base">💬</span>
+                      <h2 class="font-bold text-xs tracking-wide">온보딩 Q&A 도우미</h2>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1.5 mt-1 text-[10px] text-slate-300">
+                      <span class="bg-indigo-500/30 text-indigo-200 border border-indigo-400/30 px-2 py-0.5 rounded font-semibold">
+                        선택 과제: {activeTab}
+                      </span>
+                      {viewingDoc && (
+                        <span class="bg-blue-500/30 text-blue-200 border border-blue-400/30 px-2 py-0.5 rounded truncate max-w-[180px]">
+                          📄 {viewingDoc.title}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div class="flex items-center space-x-1.5 shrink-0">
+                    <button
+                      onClick={() => setChatWidthMode((prev) => (prev === "wide" ? "normal" : "wide"))}
+                      title="채팅창 폭 조절 (기본 / 넓게)"
+                      class="text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2 py-1.5 rounded-lg transition"
+                    >
+                      {chatWidthMode === "wide" ? "↔ 기본폭" : "⇔ 넓게"}
+                    </button>
+                    <button
+                      onClick={handleResetChat}
+                      title="대화 내역 초기화"
+                      class="text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2 py-1.5 rounded-lg transition"
+                    >
+                      🔄 초기화
+                    </button>
+                    <button
+                      onClick={() => setChatWidthMode("collapsed")}
+                      title="채팅창 접기"
+                      class="text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white border border-slate-700 px-2 py-1.5 rounded-lg transition"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+              {/* Dynamic Recommended Question Chips for Active Tab */}
+              <div class="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 space-y-1.5 shrink-0">
+                <div class="text-[11px] font-semibold text-slate-500 flex items-center justify-between">
+                  <span>💡 [{activeTab}] 자주 묻는 질문:</span>
+                </div>
+                <div class="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto custom-scrollbar">
+                  {quickQuestions.map((qText, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => handleSendQuestion(qText)}
+                      disabled={chatLoading}
+                      class="text-left text-[11px] bg-white hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-300 px-2.5 py-1 rounded-lg transition shadow-sm truncate max-w-full"
+                    >
+                      {qText}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Chat Messages Container */}
+              <div
+                ref={chatContainerRef}
+                onScroll={handleChatScroll}
+                class="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar bg-slate-50/40"
+              >
+                {messages.map((m) => (
+                  <div
+                    key={m.id}
+                    class={`flex w-full ${m.sender === "user" ? "justify-end" : "justify-start"}`}
+                  >
+                    <div
+                      class={`flex max-w-[92%] min-w-0 ${
+                        m.sender === "user" ? "flex-row-reverse" : "flex-row"
+                      } items-start`}
+                    >
+                      <div
+                        class={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 font-bold text-xs ${
+                          m.sender === "user"
+                            ? "bg-indigo-600 text-white ml-2.5 shadow-sm"
+                            : "bg-slate-800 text-white mr-2.5 shadow-sm"
+                        }`}
+                      >
+                        {m.sender === "user" ? "👤" : "🤖"}
+                      </div>
+
+                      <div class="space-y-1.5 min-w-0 flex-1">
+                        <div
+                          class={`p-3.5 rounded-2xl shadow-sm leading-relaxed text-xs overflow-hidden break-words ${
+                            m.sender === "user"
+                              ? "bg-indigo-600 text-white rounded-tr-none"
+                              : "bg-white text-slate-800 border border-slate-200 rounded-tl-none"
+                          }`}
+                        >
+                          {m.sender === "user" && m.contextBadge && (
+                            <div class="mb-1 text-[10px] text-indigo-200 font-mono">
+                              [{m.contextBadge}]
+                            </div>
+                          )}
+
+                          <div
+                            class="break-words"
+                            style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}
+                          >
+                            <FormattedContent text={m.text} isDarkBubble={m.sender === "user"} />
+                          </div>
+
+                          {/* Outline References */}
+                          {m.references && m.references.length > 0 && (
+                            <div class="mt-3 pt-2.5 border-t border-slate-100">
+                              <p class="text-[11px] font-semibold text-slate-500 mb-1.5">
+                                📚 관련 참고 문서 ({m.references.length}건):
+                              </p>
+                              <div class="space-y-1">
+                                {m.references.map((ref, idx) => (
+                                  <a
+                                    key={idx}
+                                    href={ref.url || "#"}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    class="bg-slate-50 hover:bg-blue-50/60 border border-slate-200 hover:border-blue-300 rounded-lg p-1.5 text-[11px] flex items-center justify-between gap-2 transition"
+                                  >
+                                    <span class="font-medium text-slate-700 hover:text-blue-700 truncate flex-1">
+                                      📌 {ref.title}
+                                    </span>
+                                    <span class="text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded font-mono shrink-0">
+                                      {ref.project || "문서"}
+                                    </span>
+                                  </a>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Firestore Slack References */}
+                          {m.firestore_references && m.firestore_references.length > 0 && (
+                            <div class="mt-2.5 pt-2.5 border-t border-slate-100">
+                              <p class="text-[11px] font-semibold text-amber-700 mb-1.5">
+                                💬 관련 슬랙 논의 이력 ({m.firestore_references.length}건):
+                              </p>
+                              <div class="space-y-1">
+                                {m.firestore_references.map((fs, idx) => (
+                                  <details
+                                    key={idx}
+                                    class="bg-amber-50/50 border border-amber-200/80 rounded-lg p-1.5 text-[11px]"
+                                  >
+                                    <summary class="cursor-pointer font-medium text-slate-700 truncate">
+                                      💬 <span class="font-semibold text-amber-800">#{fs.channel}</span> ·{" "}
+                                      {fs.summary || fs.title}
+                                    </summary>
+                                    <div class="mt-1.5 pt-1.5 border-t border-amber-200/60 text-[10px] text-slate-600 whitespace-pre-wrap font-mono bg-white p-2 rounded max-h-36 overflow-y-auto">
+                                      {fs.content || fs.summary}
+                                    </div>
+                                  </details>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Excel Download Button if generated */}
+                          {m.download_url && (
+                            <div class="mt-3 p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-2">
+                              <div class="min-w-0 flex-1">
+                                <p class="text-[11px] font-bold text-emerald-900 truncate">{m.filename}</p>
+                                <p class="text-[10px] text-emerald-700">표준 작업계획서(.xlsx)</p>
+                              </div>
+                              <a
+                                href={encodeURI(m.download_url)}
+                                download={m.filename || "작업계획서.xlsx"}
+                                class="bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold px-3 py-1.5 rounded-lg shrink-0"
+                              >
+                                📥 다운로드
+                              </a>
+                            </div>
+                          )}
+                        </div>
+
+                        <span
+                          class={`text-[10px] text-slate-400 block ${
+                            m.sender === "user" ? "text-right" : "text-left"
+                          }`}
+                        >
+                          {m.time}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+                {/* Simple Loading Indicator */}
+                {chatLoading && (
+                  <div class="flex justify-start w-full">
+                    <div class="bg-white border border-indigo-200 p-3.5 rounded-2xl rounded-tl-none shadow-sm flex items-center space-x-2.5">
+                      <div class="w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin shrink-0"></div>
+                      <span class="text-xs text-slate-700 font-medium">
+                        질문하신 내용을 바탕으로 답변을 정리하고 있습니다...
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Chat Input Footer */}
+              <div class="p-3.5 bg-white border-t border-slate-200 shrink-0">
+                <div class="flex items-end space-x-2">
+                  <textarea
+                    rows={2}
+                    value={inputText}
+                    onChange={(e) => setInputText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendQuestion();
+                      }
+                    }}
+                    placeholder={`[${activeTab}] 업무 관련 궁금한 점을 입력해 주세요...`}
+                    disabled={chatLoading}
+                    class="flex-1 px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-xs resize-none"
+                  />
+                  <button
+                    onClick={() => handleSendQuestion()}
+                    disabled={chatLoading || !inputText.trim()}
+                    class={`px-4 py-3 rounded-xl font-semibold text-xs transition shadow-sm shrink-0 ${
+                      chatLoading || !inputText.trim()
+                        ? "bg-slate-200 text-slate-400 cursor-not-allowed"
+                        : "bg-indigo-600 hover:bg-indigo-700 text-white"
+                    }`}
+                  >
+                    전송 🚀
+                  </button>
+                </div>
+              </div>
+              </aside>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<OnboardingApp />);
+  </script>
+</body>
+</html>

@@ -3,10 +3,10 @@ import asyncio
 import logging
 import datetime
 from typing import Dict, Any, Optional, List
-from ..outline_client import OutlineClient, PROJECT_DEFAULTS, extract_search_keywords
+from ..outline_client import OutlineClient, PROJECT_DEFAULTS, detect_project_scope, extract_search_keywords
 from ..firestore_client import FirestoreClient
 from ..gemini_client import GeminiClient
-from ..excel_generator import generate_work_plan_from_template
+from ..excel_generator import generate_work_plan_from_template, _normalize_cell_text
 from ..session_store import SessionStore
 from .intent_router import IntentRouter
 
@@ -30,22 +30,38 @@ class WorkPlanGeneratorSubAgent:
 
     @staticmethod
     def _filter_relevant_outline_docs(query_text: str, docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """사용자의 요청 주제어와 전혀 맞지 않는 무관한 Outline 기본 문서를 제외합니다."""
+        """사용자의 요청 주제어(및 한/영 기술 동의어)와 부합하는 Outline 문서를 선별합니다."""
         if not docs:
             return []
         first_lines = "\n".join(query_text.splitlines()[:8])
         kws = [k.lower() for k in extract_search_keywords(first_lines) if len(k) >= 2]
-        stop_kws = {"아래", "내용", "바탕", "작업", "계획서", "작성", "요청", "개요", "항목", "프로젝트", "작성해줘", "만들어줘"}
+        stop_kws = {"아래", "내용", "바탕", "작업", "계획서", "작성", "요청", "개요", "항목", "프로젝트", "작성해줘", "만들어줘", "대상", "작업일시"}
         core_kws = [k for k in kws if k not in stop_kws]
+
+        # 한/영 기술 동의어 추가 (예: 사용자가 'proxy'라고 입력해도 Outline의 '프록시 egress 설정' 문서가 필터링되지 않도록 보장)
+        q_lower = first_lines.lower()
+        if any(w in q_lower for w in ["proxy", "프록시", "nginx", "timeout", "타임아웃", "egress", "ce-web"]):
+            for syn in ["프록시", "proxy", "egress", "nginx", "timeout", "타임아웃", "ce-web"]:
+                if syn not in core_kws:
+                    core_kws.append(syn)
+        if any(w in q_lower for w in ["firewall", "방화벽", "포트", "port"]):
+            for syn in ["방화벽", "firewall"]:
+                if syn not in core_kws:
+                    core_kws.append(syn)
+        if any(w in q_lower for w in ["ssl", "tls", "cert", "인증서"]):
+            for syn in ["인증서", "ssl"]:
+                if syn not in core_kws:
+                    core_kws.append(syn)
+
         if not core_kws:
-            return []
+            return docs[:3]
 
         relevant = []
         for d in docs:
-            hay = ((d.get("title") or "") + " " + (d.get("content") or "")[:400]).lower()
+            hay = ((d.get("title") or "") + " " + (d.get("content") or "")[:1200]).lower()
             if any(k in hay for k in core_kws):
                 relevant.append(d)
-        return relevant[:3]
+        return relevant[:4] if relevant else docs[:2]
 
     async def handle_partial_content_request(
         self,
@@ -82,8 +98,9 @@ class WorkPlanGeneratorSubAgent:
         )
 
         short_search_query = " ".join([ln.strip() for ln in combined_text.splitlines()[:4] if ln.strip()])[:120]
-        outline_task = self.outline.search_documents(short_search_query, project_scope=session.get("project_scope"), strict_project_filter=False)
-        firestore_task = self.firestore.search_context(short_search_query, project_scope=session.get("project_scope"), limit=2)
+        canonical_scope = detect_project_scope(combined_text) or detect_project_scope(session.get("project_scope") or "")
+        outline_task = self.outline.search_documents(short_search_query, project_scope=canonical_scope, strict_project_filter=False)
+        firestore_task = self.firestore.search_context(short_search_query, project_scope=canonical_scope, limit=3)
         search_res, fs_res = await asyncio.gather(outline_task, firestore_task)
 
         relevant_docs = self._filter_relevant_outline_docs(combined_text, search_res.get("documents", []))
@@ -101,7 +118,8 @@ class WorkPlanGeneratorSubAgent:
             ]
         )
 
-        if api_key:
+        effective_key = GeminiClient.resolve_api_key(api_key)
+        if effective_key:
             system_prompt = (
                 "당신은 사내 클라우드 인프라 작업계획서 작성 전문 AI 에이전트입니다.\n"
                 "사용자가 작업계획서 작성을 위해 초안 내용을 보내주었으나, 사내 표준 엑셀 양식을 완성하기에 일부 정보가 부족합니다.\n"
@@ -120,7 +138,7 @@ class WorkPlanGeneratorSubAgent:
             try:
                 ai_reply = await GeminiClient.generate_content(
                     prompt=user_prompt,
-                    api_key=api_key,
+                    api_key=effective_key,
                     model=model,
                     key_kind=key_kind,
                     project_id=project_id,
@@ -182,35 +200,36 @@ class WorkPlanGeneratorSubAgent:
         """
         사용자가 작업 개요, 대상, 단계별 절차 등이 포함된 구체적인 작업 내용을 직접 입력했거나,
         이전 초안(user_draft_text)에 부족한 정보를 추가로 입력하여 내용이 충분해진 경우,
-        사용자 제공 내용을 100% 반영하여 즉시 엑셀(.xlsx)을 생성합니다.
+        Outline 과거 유사 작업계획서 및 Firestore 운영 이력을 조회·합성하여 구체적인 실행 절차(CLI 포함)가 담긴 엑셀(.xlsx)을 생성합니다.
         """
         prev_draft = session.get("user_draft_text", "").strip()
         full_spec_text = f"{prev_draft}\n{msg_clean}".strip() if (prev_draft and prev_draft not in msg_clean) else msg_clean
 
-        parsed_spec = IntentRouter.parse_user_workplan_spec(full_spec_text, session.get("project_scope"))
-        target_project = parsed_spec.get("project_account") or session.get("project_scope") or "GCP"
-        session["project_scope"] = target_project
+        canonical_scope = detect_project_scope(full_spec_text) or detect_project_scope(session.get("project_scope") or "") or "DQA"
+        parsed_spec = IntentRouter.parse_user_workplan_spec(full_spec_text, canonical_scope)
+        target_project = parsed_spec.get("project_account") or canonical_scope
+        session["project_scope"] = canonical_scope
         session["task_topic"] = parsed_spec.get("title") or full_spec_text[:80]
         session["user_draft_text"] = ""  # 생성 완료 시 누적 초안 초기화
 
         step1_desc = (
-            f"🧭 Supervisor · IntentRouter: 사용자 상세 작업 명세 확인 완료 (프로젝트: {target_project}) → 즉시 엑셀 생성"
+            f"🧭 Supervisor · IntentRouter: 작업 명세 확인 완료 (과제: {canonical_scope}, 프로젝트: {target_project}) → 과거 작업계획서 검색 및 엑셀 생성"
         )
         SessionStore.init_live_status(
             session=session,
             subagent=self.SUBAGENT_NAME,
             subagent_label=self.SUBAGENT_LABEL,
-            current_step=f"사용자 입력 작업 명세({parsed_spec.get('title')}) 구조화 파싱 및 엑셀 데이터 구성 중...",
+            current_step=f"[{canonical_scope}] 관련 사내 Outline 과거 작업계획서 및 Firestore 운영 이력 조회 중...",
             initial_steps=[
                 {"step": step1_desc, "status": "done"},
-                {"step": "📝 사용자 제공 작업계획(개요·매핑·단계별 절차·검증·롤백) 구조화 추출", "status": "running"},
+                {"step": "📚 Outline 과거 유사 작업계획서 & 🔥 Firestore 운영 이력 검색 및 상세 작업절차 합성", "status": "running"},
                 {"step": "📊 ExcelGenerator: 사내 원본 서식(standard_work_plan_template.xlsx) 엑셀 파일 빌드", "status": "pending"}
             ]
         )
 
-        short_search_query = " ".join([ln.strip() for ln in full_spec_text.splitlines()[:6] if ln.strip()])[:150]
-        outline_task = self.outline.search_documents(short_search_query, project_scope=session.get("project_scope"), strict_project_filter=False)
-        firestore_task = self.firestore.search_context(short_search_query, project_scope=session.get("project_scope"), limit=2)
+        short_search_query = " ".join([ln.strip() for ln in full_spec_text.splitlines()[:6] if ln.strip()])[:160]
+        outline_task = self.outline.search_documents(short_search_query, project_scope=canonical_scope, strict_project_filter=False)
+        firestore_task = self.firestore.search_context(short_search_query, project_scope=canonical_scope, limit=3)
         search_res, fs_res = await asyncio.gather(outline_task, firestore_task)
 
         relevant_outline_docs = self._filter_relevant_outline_docs(full_spec_text, search_res.get("documents", []))
@@ -218,51 +237,80 @@ class WorkPlanGeneratorSubAgent:
         session["referenced_docs"] = relevant_outline_docs
         session["firestore_docs"] = firestore_docs
 
+        # 검색된 Outline 작업계획서 및 Firestore 운영 컨텍스트를 반영하여 구체적인 기술 절차(사전작업·본작업·롤백) 합성
+        parsed_spec = IntentRouter.synthesize_technical_workplan(
+            full_spec_text,
+            parsed_spec,
+            relevant_outline_docs,
+            firestore_docs,
+        )
+
+        outline_context = ""
+        for d in relevant_outline_docs:
+            outline_context += f"### [Outline 참조 작업계획서: {d.get('title')}]\nURL: {d.get('url')}\n내용:\n{d.get('content', '')[:2500]}\n\n"
+        session["outline_context"] = outline_context
+
+        firestore_context = ""
+        for fd in firestore_docs:
+            firestore_context += (
+                f"### [Firestore 슬랙/운영 이력] 채널: #{fd.get('channel')} | 일시: {fd.get('created_at')}\n"
+                f"내용:\n{fd.get('content', '')[:1200]}\n\n"
+            )
+        session["firestore_context"] = firestore_context
+
         SessionStore.update_live_status(
             session=session,
-            current_step="사용자 작업 명세 기반 사내 표준 작업계획서(.xlsx) 빌드 중...",
+            current_step="사내 Outline 참조 작업계획서 기반 상세 실행 절차 구성 및 엑셀(.xlsx) 빌드 중...",
             steps=[
                 {"step": step1_desc, "status": "done"},
-                {"step": f"📝 사용자 작업 명세 파싱 완료 (대상: {parsed_spec.get('work_target')})", "status": "done"},
+                {"step": f"📚 Outline 참조 문서 {len(relevant_outline_docs)}건 · 🔥 Firestore 이력 {len(firestore_docs)}건 기반 상세 절차 구성 완료", "status": "done"},
                 {"step": "📊 ExcelGenerator: 사내 원본 서식(.xlsx) 엑셀 파일 빌드 중...", "status": "running"}
             ]
         )
 
+        parsed_spec.pop("_user_provided_steps", None)
         plan_data = dict(parsed_spec)
+        effective_key = GeminiClient.resolve_api_key(api_key)
 
-        if api_key:
+        if effective_key:
             system_prompt = (
                 "당신은 사내 클라우드 인프라 작업계획서 전문 작성 에이전트입니다.\n"
-                "사용자가 직접 구체적인 작업계획서 초안/명세(개요, 프로젝트, Target, 매핑, 단계별 계획, 명령어, 검증, 롤백 등)를 제공했습니다.\n"
-                "절대 다른 무관한 작업(예: Service Account 권한 부여 등)으로 내용을 바꾸지 말고, 오직 [사용자가 입력한 작업 명세 원문]의 모든 세부 사항(폴더 매핑, gsutil/CLI 명령어, 단계 1~6, 검증 항목, 리스크 및 롤백 계획)을 빠짐없이 충실하게 반영하여 사내 표준 엑셀 양식용 JSON을 작성하세요.\n"
+                "사용자의 작업 요청 내용과 [검색된 사내 Outline 과거 작업계획서], [검색된 Firestore 운영 이력], 그리고 [1차 기술 절차 합성 초안]을 바탕으로 실제 엔지니어가 즉시 보고 작업할 수 있는 구체적이고 정확한 사내 표준 작업계획서 엑셀용 JSON을 작성하세요.\n"
+                "핵심 작성 원칙:\n"
+                "1. 사용자가 짧은 작업 요청이나 슬롯 값(예: 대상, 프로젝트, 작업, 작업일시)만 입력한 경우, 절대 사용자의 입력 문장을 그대로 'work_steps'에 복사해 넣지 마세요!\n"
+                "2. 반드시 [검색된 사내 Outline 과거 작업계획서] 및 [1차 기술 절차 합성 초안]의 실제 사내 작업 절차 형식을 최우선으로 준수하세요:\n"
+                "   - 특히 DQA 등 사내 프록시(dqa-p-service-ce-web-an3a-001) Nginx timeout 변경 작업인 경우, 사내 실제 설정 파일 경로(/etc/nginx/conf.d/proxy.conf), 백업 방식(sudo cp proxy.conf proxy.conf.YYYYMMDD), 지시어(proxy_connect_read_timeout 120s -> 180s 으로 수정 -> 저장), 검증 및 반영 명령어(sudo nginx -t -> 문법 검사, sudo systemctl reload nginx -> reload 반영, sudo nginx -T 2>&1 | grep -i \"proxy_connect_read_timeout\" -> 180s 으로 변경 확인), 그리고 복구 절차(1. proxy.conf.YYYYMMDD 백업 파일로 원복 및 reload)를 그대로 유지하세요.\n"
+                "3. 만약 사용자가 이미 단계 1~6 등 상세 런북 원문을 직접 붙여넣은 경우에는 해당 원문의 모든 단계와 명령어를 빠짐없이 보존하세요.\n"
                 "반드시 순수한 JSON 문자열만 출력하세요.\n"
                 "JSON 스키마:\n"
                 "{\n"
-                '  "target_name": "프로젝트명 또는 대상 리소스 요약",\n'
-                '  "title": "[프로젝트명] 작업 명칭",\n'
-                '  "ticket_id": "BDP - 발급예정",\n'
-                '  "requester": "요청 담당자",\n'
-                '  "assignee": "클라우드운영파트 (DevOps 엔지니어)",\n'
-                '  "impact": "영향 범위 및 다운타임/대응 방안 요약",\n'
-                '  "request_detail": "1. 개요, 작업 범위, Source -> Target 매핑 등 상세 내용",\n'
+                '  "target_name": "대상 리소스 또는 프로젝트 요약",\n'
+                '  "title": "목적 / 작업 명칭 (예: nginx proxy 설정)",\n'
+                '  "ticket_id": "Jira Ticket 번호 (예: BDP - 190997)",\n'
+                '  "requester": "요청자(확인자) (예: 구희재 (삼성전자))",\n'
+                '  "assignee": "처리담당자 (예: 유재현/이동훈 (클로잇))",\n'
+                '  "impact": "영향 범위 : None\\n복구 방안 : nginx 설정 원복",\n'
+                '  "request_detail": "요청 내용 전문",\n'
                 '  "env_cloud": "GCP",\n'
-                '  "project_account": "사용자가 명시한 프로젝트 ID (예: analytics-stg)",\n'
-                '  "work_target": "사용자가 명시한 Target 및 Source 인스턴스 목록",\n'
-                '  "work_time": "사용자가 명시한 일정(안) 또는 작업 일시",\n'
-                '  "pre_work": "사전 조사(단계 1) 및 사전 준비(단계 2) 상세 항목과 명령어",\n'
-                '  "work_steps": "데이터 이관(단계 3, gsutil 명령어 포함), 환경 정리(단계 4), 검증(단계 5), 전환 및 정리(단계 6) 상세 절차",\n'
-                '  "rollback_plan": "롤백 계획 및 리스크 대응 방안 상세"\n'
+                '  "project_account": "대상 GCP 프로젝트 ID (예: bigdata-dqa-service)",\n'
+                '  "work_target": "구체적인 작업 대상 VM/리소스명 (예: dqa-p-service-ce-web-an3a-001)",\n'
+                '  "work_time": "작업 예정 일시 (예: 2026-10-27 14:00 ~ 14:30)",\n'
+                '  "pre_work": "사전 테스트 및 선행 작업 확인 필요시 작성합니다.",\n'
+                '  "work_steps": "사내 Outline 표준 작업 절차 (예: 1. nginx conf 수정\\ndqa-p-service-ce-web-an3a-001 접속\\ncd /etc/nginx/conf.d/\\nsudo cp proxy.conf proxy.conf.YYYYMMDD\\nsudo vi proxy.conf\\nproxy_connect_read_timeout 120s -> 180s 으로 수정 -> 저장\\nsudo nginx -t -> 문법 검사\\nsudo systemctl reload nginx -> reload 반영\\nsudo nginx -T 2>&1 | grep -i \\"proxy_connect_read_timeout\\" -> 180s 으로 변경 확인)",\n'
+                '  "rollback_plan": "복구 절차 (예: 1. proxy.conf.YYYYMMDD 백업 파일로 원복 및 reload)"\n'
                 "}"
             )
             user_prompt = (
-                f"[사용자가 입력한 작업 명세 원문 (최우선 반영 필수)]\n{full_spec_text}\n\n"
-                f"[1차 구조화 추출 결과]\n{parsed_spec}\n\n"
-                "위 사용자 입력 원문의 모든 단계, 매핑 정보, CLI 명령어(gsutil, du, df 등), 검증 및 롤백 계획을 누락 없이 반영하여 JSON을 작성하세요."
+                f"[사용자가 입력한 작업 요청 원문]\n{full_spec_text}\n\n"
+                f"[1차 기술 절차 합성 초안 (사내 Outline 표준 작업계획서 기반)]\n{parsed_spec}\n\n"
+                f"[검색된 사내 Outline 과거 작업계획서 컨텍스트]\n{outline_context or '(직접 일치 문서 없음)'}\n\n"
+                f"[검색된 Firestore 사내 슬랙/운영 이력 컨텍스트]\n{firestore_context or '(관련 슬랙 이력 없음)'}\n\n"
+                "위 [검색된 사내 Outline 과거 작업계획서 컨텍스트]와 [1차 기술 절차 합성 초안]의 실제 명령어·경로·양식을 그대로 반영하여 작업계획서 JSON을 작성하세요."
             )
             try:
                 ai_json_str = await GeminiClient.generate_content(
                     prompt=user_prompt,
-                    api_key=api_key,
+                    api_key=effective_key,
                     model=model,
                     key_kind=key_kind,
                     project_id=project_id,
@@ -274,14 +322,20 @@ class WorkPlanGeneratorSubAgent:
                 if isinstance(ai_plan, dict):
                     for k, v in ai_plan.items():
                         if v and str(v).strip():
-                            plan_data[k] = str(v).strip()
+                            val_str = str(v).strip()
+                            if k == "work_steps" and (val_str == full_spec_text.strip() or len(val_str) < 30):
+                                continue
+                            plan_data[k] = val_str
             except Exception as e:
-                logger.warning("상세 명세 기반 Gemini JSON 생성 실패 (구조화 파서 결과로 엑셀 생성): %s", e)
+                logger.warning("상세 명세 기반 Gemini JSON 생성 실패 (합성된 기술 절차 파서 결과로 엑셀 생성): %s", e)
 
         prev_plan_data = session.get("last_plan_data") or {}
         for key, val in parsed_spec.items():
-            if not plan_data.get(key) or len(str(plan_data.get(key)).strip()) < 3:
+            if not plan_data.get(key) or len(str(plan_data.get(key)).strip()) < 2:
                 plan_data[key] = prev_plan_data.get(key) or val
+
+        for k, v in list(plan_data.items()):
+            plan_data[k] = _normalize_cell_text(v)
 
         filename = await asyncio.to_thread(generate_work_plan_from_template, plan_data)
         final_steps = SessionStore.finish_live_status(session)
@@ -289,24 +343,31 @@ class WorkPlanGeneratorSubAgent:
         session["last_plan_data"] = dict(plan_data)
         download_url = f"/api/download/{filename}"
 
+        ref_titles_str = (
+            "\n".join([f"  - 📄 `{d.get('title')}`" for d in relevant_outline_docs[:3]])
+            if relevant_outline_docs
+            else "  - 📄 사내 표준 인프라 작업계획서 런북"
+        )
+
         reply = (
-            f"🎉 **[사용자 입력 명세 기반 사내 표준 작업계획서(Excel) 생성 완료!]**\n\n"
-            f"입력해 주신 **`{plan_data.get('title')}`** 내용을 바탕으로 사내 표준 작업계획서 양식(`standard_work_plan_template.xlsx`)에 모든 항목을 매핑하여 엑셀 파일을 생성했습니다.\n\n"
+            f"🎉 **[사내 Outline 작업계획서 & 운영 이력 기반 표준 작업계획서(Excel) 생성 완료!]**\n\n"
+            f"요청하신 **`{plan_data.get('title')}`** 작업을 위해 사내 Outline의 과거 유사 작업계획서 및 Firestore 운영 히스토리를 조회하여 구체적인 **사전 점검 · 설정 백업 · 본 작업(CLI/파라미터 변경) · 무중단 반영 · 롤백 절차**를 포함한 엑셀 파일을 생성했습니다.\n\n"
             f"---\n"
             f"### 📋 작업계획서 반영 요약\n"
-            f"• **프로젝트 (`Project/Account`)**: `{plan_data.get('project_account')}` ({plan_data.get('env_cloud', 'GCP')})\n"
+            f"• **과제 / 프로젝트 (`Project/Account`)**: `{canonical_scope}` / `{plan_data.get('project_account')}` ({plan_data.get('env_cloud', 'GCP')})\n"
             f"• **작업 명칭**: {plan_data.get('title')}\n"
-            f"• **작업 대상 (`Target / Source`)**: `{plan_data.get('work_target')}`\n"
+            f"• **작업 대상 (`Target`)**: `{plan_data.get('work_target')}`\n"
             f"• **작업 일정**: `{plan_data.get('work_time')}`\n"
-            f"• **영향도 및 리스크 대응**: {plan_data.get('impact')}\n\n"
-            f"#### 1️⃣ 요청 개요 및 매핑 정보\n"
-            f"```text\n{plan_data.get('request_detail', '')[:600]}\n```\n\n"
-            f"#### 2️⃣ 사전 작업 (사전 조사 & 사전 준비)\n"
-            f"```text\n{plan_data.get('pre_work', '')[:700]}\n```\n\n"
-            f"#### 3️⃣ 본 작업 절차 (데이터 이관 · 환경 정리 · 검증 · 전환)\n"
-            f"```text\n{plan_data.get('work_steps', '')[:900]}\n```\n\n"
-            f"#### 4️⃣ 롤백 계획 및 예외처리 방안\n"
-            f"```text\n{plan_data.get('rollback_plan', '')[:500]}\n```\n\n"
+            f"• **영향도 및 복구 방안**: {plan_data.get('impact')}\n"
+            f"• **참조한 사내 Outline 문서**:\n{ref_titles_str}\n\n"
+            f"#### 1️⃣ 요청 내용 (배경 · 대상 리소스 · 변경 파라미터)\n"
+            f"```text\n{plan_data.get('request_detail', '')[:700]}\n```\n\n"
+            f"#### 2️⃣ 사전 작업 (접속 · 현행 설정 점검 · 백업 CLI)\n"
+            f"```text\n{plan_data.get('pre_work', '')[:800]}\n```\n\n"
+            f"#### 3️⃣ 본 작업 절차 (파라미터 수정 · 문법 검증 · 무중단 Reload · 사후 검증)\n"
+            f"```text\n{plan_data.get('work_steps', '')[:1100]}\n```\n\n"
+            f"#### 4️⃣ 롤백 계획 (백업본 원복 및 재검증 절차)\n"
+            f"```text\n{plan_data.get('rollback_plan', '')[:600]}\n```\n\n"
             f"---\n"
             f"아래 **`📥 원본 엑셀 다운로드`** 버튼을 클릭하여 생성된 작업계획서(`.xlsx`) 파일을 확인하세요!"
         )
@@ -317,7 +378,7 @@ class WorkPlanGeneratorSubAgent:
             "state": "COMPLETED",
             "download_url": download_url,
             "filename": filename,
-            "project_scope": target_project,
+            "project_scope": canonical_scope,
             "plan_data": plan_data,
             "references": relevant_outline_docs,
             "firestore_references": firestore_docs,
@@ -357,8 +418,9 @@ class WorkPlanGeneratorSubAgent:
                 project_id=project_id,
             )
 
-        current_project = session.get("project_scope")
+        current_project = detect_project_scope(msg_clean) or detect_project_scope(session.get("project_scope") or "")
         session["task_topic"] = msg_clean
+        session["user_draft_text"] = msg_clean
 
         step1_desc = f"🧭 Supervisor · IntentRouter: 작업계획서 작성 요청 감지 (필수 정보 미입력) → {self.SUBAGENT_NAME} 라우팅"
         SessionStore.init_live_status(
@@ -421,7 +483,8 @@ class WorkPlanGeneratorSubAgent:
             )
         session["firestore_context"] = firestore_context
 
-        if api_key:
+        effective_key = GeminiClient.resolve_api_key(api_key)
+        if effective_key:
             system_prompt = (
                 "당신은 사내 클라우드 인프라 작업계획서 전문 AI 에이전트입니다.\n"
                 "사용자가 구체적인 작업 내용 없이 작업계획서 작성을 요청했습니다.\n"
@@ -437,7 +500,7 @@ class WorkPlanGeneratorSubAgent:
             try:
                 ai_reply = await GeminiClient.generate_content(
                     prompt=user_prompt,
-                    api_key=api_key,
+                    api_key=effective_key,
                     model=model,
                     key_kind=key_kind,
                     project_id=project_id,
@@ -505,18 +568,17 @@ class WorkPlanGeneratorSubAgent:
         latest_user_msg: Optional[str] = None,
     ) -> Dict[str, Any]:
         """수집된 슬롯 또는 누적된 사용자 초안을 바탕으로 사내 표준 서식 엑셀(.xlsx)을 생성합니다."""
-        # 이전 초안(user_draft_text)이 있거나 상세 명세가 입력된 경우 direct_spec_generate로 처리하여 일반 작업도 완벽 지원!
-        if session.get("user_draft_text") or (latest_user_msg and IntentRouter.has_detailed_workplan_spec(latest_user_msg, session)):
-            # 단, 전형적인 IAM 그룹/이메일 슬롯 입력인 경우 아래 슬롯 생성기와 호환되도록 분기
-            if not IntentRouter.has_email(latest_user_msg or "") or session.get("user_draft_text"):
-                return await self.handle_direct_spec_generate(
-                    session=session,
-                    msg_clean=latest_user_msg or "",
-                    api_key=api_key,
-                    model=model,
-                    key_kind=key_kind,
-                    project_id=project_id,
-                )
+        # 이메일 기반 IAM 계정 추가 작업이 아닌 일반 인프라 작업이거나 누적 초안이 있는 경우 direct_spec_generate로 라우팅
+        has_iam_email = IntentRouter.has_email(latest_user_msg or "") or bool(session.get("slots", {}).get("user_email"))
+        if not has_iam_email or session.get("user_draft_text"):
+            return await self.handle_direct_spec_generate(
+                session=session,
+                msg_clean=latest_user_msg or "",
+                api_key=api_key,
+                model=model,
+                key_kind=key_kind,
+                project_id=project_id,
+            )
 
         current_project = session.get("project_scope") or "BDA"
         ref_doc = next(
@@ -643,9 +705,13 @@ class WorkPlanGeneratorSubAgent:
             ]
         )
 
+        for k, v in list(plan_data.items()):
+            plan_data[k] = _normalize_cell_text(v)
+
         filename = await asyncio.to_thread(generate_work_plan_from_template, plan_data)
         final_steps = SessionStore.finish_live_status(session)
         session["state"] = "COMPLETED"
+        session["last_plan_data"] = dict(plan_data)
         download_url = f"/api/download/{filename}"
 
         reply = (
