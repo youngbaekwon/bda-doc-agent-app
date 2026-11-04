@@ -26,8 +26,10 @@ main_agent_service/data/sessions.json
 main_agent_service/data/chat_sessions.json
 main_agent_service/data/server_ai_config.json
 
-# OS / IDE files
+# OS / IDE / Release archives
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+*.zip
+
