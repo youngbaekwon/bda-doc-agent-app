@@ -8,7 +8,7 @@ from typing import Optional, Dict, Any
 
 from .agent import DocumentGenAgent
 from .excel_generator import GENERATED_DIR
-from .gemini_client import GeminiClient
+from .gemini_client import GeminiClient, SUPPORTED_MODELS, DEFAULT_GCP_PROJECT
 
 load_dotenv()
 
@@ -46,13 +46,7 @@ async def health_endpoint():
         "firestore_project": agent.firestore.project_id,
         "firestore_collection": agent.firestore.collection_name,
         "ai_config": agent.get_public_ai_config(),
-        "supported_models": [
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
-        ],
+        "supported_models": [m["id"] for m in SUPPORTED_MODELS],
     }
 
 @app.get("/api/ai-config")
@@ -131,25 +125,93 @@ async def get_onboarding_data_endpoint(project_scope: str = "ALL"):
         raise HTTPException(status_code=500, detail=str(e))
 
 class ProbeRequest(BaseModel):
-    apiKey: str
-    keyKind: str = "aistudio"
-    model: str = "gemini-3.5-flash-lite"
+    apiKey: Optional[str] = ""
+    keyKind: str = "agentplatform"
+    model: str = "gemini-4-hydrogen"
     projectId: Optional[str] = ""
+    useWebSearch: Optional[bool] = False
+
+
+class CatalogRequest(BaseModel):
+    apiKey: Optional[str] = ""
+    keyKind: str = "aistudio"
+
+
+@app.post("/api/models-catalog")
+async def models_catalog_endpoint(req: CatalogRequest):
+    """Gemini ListModels API를 조회하여 사용 가능한 모델 목록(Gemini 4 상단 병합 포함)을 반환합니다."""
+    try:
+        models = await GeminiClient.fetch_model_catalog(req.apiKey or "", req.keyKind)
+        return {"success": True, "models": models}
+    except Exception as e:
+        return {"success": False, "message": str(e), "models": SUPPORTED_MODELS}
+
 
 @app.post("/api/probe-key")
 async def probe_key_endpoint(req: ProbeRequest):
-    """API Key 및 모델 연결 상태를 테스트합니다."""
+    """
+    mock-exam-app AISettingsModal.tsx의 handleTestConnection + probeKeyKind 로직과 동일하게
+    API Key / Vertex AI (locations/global) 연결 및 Search Grounding 상태를 테스트합니다.
+    """
+    key = (req.apiKey or "").strip()
+    kind = req.keyKind or "agentplatform"
+    model = (req.model or "gemini-4-hydrogen").strip()
+    pid = (req.projectId or "").strip() or DEFAULT_GCP_PROJECT
+    kind_label = "Agent Platform (Vertex AI)" if kind == "agentplatform" else "AI Studio"
+
     try:
+        # 1. 기본 호출 테스트 (thinkingConfig: low 자동 적용)
         await GeminiClient.generate_content(
-            prompt='Reply "OK" in JSON: {"status": "OK"}',
-            api_key=req.apiKey,
-            model=req.model,
-            key_kind=req.keyKind,
-            project_id=req.projectId or "",
-            temperature=0.1
+            prompt='Reply "OK"',
+            api_key=key,
+            model=model,
+            key_kind=kind,
+            project_id=pid,
+            temperature=0.1,
+            use_google_search=False,
         )
-        return {"success": True, "message": f"연결 성공! [{req.keyKind} · {req.model}] 정상 작동 확인"}
+
+        # 2. 실시간 웹 검색(useWebSearch) 옵션을 켠 경우 Search Grounding 추가 테스트
+        if req.useWebSearch:
+            try:
+                await GeminiClient.generate_content_with_sources(
+                    prompt="Google Cloud BigQuery IAM roles",
+                    api_key=key,
+                    model=model,
+                    key_kind=kind,
+                    project_id=pid,
+                    temperature=0.1,
+                    use_google_search=True,
+                )
+                return {
+                    "success": True,
+                    "message": f"연결 성공! [{kind_label} · {model}] API 및 실시간 웹 검색(Search Grounding)이 모두 정상 작동합니다.",
+                }
+            except Exception:
+                return {
+                    "success": True,
+                    "message": f"API 연결 성공! [{kind_label} · {model}] (단, 실시간 웹 검색은 현재 키/모델에서 제한되어 고속 모드로 자동 전환됩니다.)",
+                }
+
+        auth_note = " (서버 Vertex AI ADC 인증 활용)" if not key and kind == "agentplatform" else ""
+        return {
+            "success": True,
+            "message": f"연결 성공! [{kind_label} · {model}]{auth_note} 고속 분석 모드로 정상 작동합니다.",
+        }
     except Exception as e:
+        # 키가 비어있지 않은데 실패한 경우 반대쪽 엔드포인트(aistudio <-> agentplatform)에서 동작하는지 확인
+        if key:
+            actual_kind = await GeminiClient.probe_key_kind(key, pid)
+            if actual_kind and actual_kind != kind:
+                actual_label = "AI Studio" if actual_kind == "aistudio" else "Agent Platform"
+                return {
+                    "success": False,
+                    "detectedKeyKind": actual_kind,
+                    "message": (
+                        f"이 키는 {actual_label} 키입니다. "
+                        f"위에서 {actual_label} 칸에 입력하고 선택한 뒤 다시 시도해주세요."
+                    ),
+                }
         return {"success": False, "message": str(e)}
 
 from urllib.parse import unquote, quote

@@ -38,16 +38,49 @@
     const { useState, useEffect, useRef } = React;
 
     const DEFAULT_MODELS = [
-      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', desc: '최신 플래그십 Flash 모델 (고성능)', badge: '최신' },
-      { id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash', desc: '복잡한 아키텍처 및 런북 심층 분석', badge: '고성능' },
-      { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', desc: '안정적인 성능과 높은 정확도', badge: '안정' },
-      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', desc: '빠른 응답과 무료 쿼터 최적화', badge: '추천' },
-      { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite', desc: '초경량/고속 응답 모델', badge: '빠름' },
+      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', desc: '최신 Gemini 4 고속/고정확도 모델. 빠른 응답과 높은 아키텍처·런북 추론 정확도 (기본 추천)', badge: 'Gemini 4 추천' },
+      { id: 'gemini-4-argon', name: 'Gemini 4 Argon', desc: '최신 Gemini 4 심층 추론 모델. 복잡한 클라우드 아키텍처 및 작업계획서 정밀 검증', badge: 'Gemini 4 심층' },
+      { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', desc: '최신 Gemini 4 대형 플래그십 모델. 트래픽 집중 시 429 한도 초과가 발생할 수 있음', badge: 'Gemini 4 플래그십' },
+      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', desc: 'Gemini 3.8 플래그십 Flash 모델. 수요가 몰리면 503이 발생할 수 있음', badge: '3.8 최신' },
+      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', desc: '경량 모델. 빠른 응답과 안정적인 검색 그라운딩', badge: '안정' },
+      { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite', desc: '초경량/고속 모델. 가볍고 빠른 기술 질의응답에 최적화', badge: '빠름' },
+      { id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash', desc: '고성능 모델. 복잡한 아키텍처 및 런북 트레이드오프 분석', badge: '고성능' },
+      { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', desc: '안정적인 성능과 광범위한 웹 검색 그라운딩 지원', badge: '안정' },
     ];
 
     const STORAGE_KEY = "BDA_DOC_AGENT_AI_CONFIG";
+    const CATALOG_KEY = "BDA_DOC_AGENT_MODEL_CATALOG";
     const ACTIVE_SESSION_KEY = "BDA_DOC_AGENT_ACTIVE_SESSION_ID";
     const LOCAL_SESSIONS_KEY = "BDA_DOC_AGENT_LOCAL_SESSIONS";
+
+    function getCachedModelCatalog() {
+      try {
+        const raw = localStorage.getItem(CATALOG_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed.models) || parsed.models.length === 0) return null;
+        const normalized = parsed.models.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          desc: m.desc || m.description || "",
+          badge: m.badge || (String(m.id).startsWith("gemini-4") ? "Gemini 4" : "Flash")
+        }));
+        const existingIds = new Set(normalized.map((m) => m.id));
+        const gemini4Models = DEFAULT_MODELS.filter((m) => m.id.startsWith("gemini-4-") && !existingIds.has(m.id));
+        return {
+          ...parsed,
+          models: [...gemini4Models, ...normalized]
+        };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function saveModelCatalog(models) {
+      try {
+        localStorage.setItem(CATALOG_KEY, JSON.stringify({ models, fetchedAt: new Date().toISOString() }));
+      } catch (e) {}
+    }
 
     function createWelcomeMessage() {
       return {
@@ -61,16 +94,33 @@
     }
 
     function getInitialConfig() {
+      let parsed = {};
       try {
         const saved = localStorage.getItem(STORAGE_KEY);
-        if (saved) return JSON.parse(saved);
+        if (saved) parsed = JSON.parse(saved) || {};
       } catch (e) {}
+
+      const aiStudioKey = parsed.aiStudioKey || "";
+      const agentPlatformKey = parsed.agentPlatformKey || "";
+      let activeKeyKind = parsed.activeKeyKind === "aistudio" ? "aistudio" : "agentplatform";
+      if (!parsed.activeKeyKind) {
+        activeKeyKind = aiStudioKey && !agentPlatformKey ? "aistudio" : "agentplatform";
+      }
+
+      // 기존 구버전 설정(gemini-3.x)에서 gemini-4 마이그레이션이 아직 안 된 경우 기본 모델을 gemini-4-hydrogen으로 승격
+      let model = parsed.model || "gemini-4-hydrogen";
+      if (!parsed.gemini4Migrated && (!parsed.model || String(parsed.model).startsWith("gemini-3."))) {
+        model = "gemini-4-hydrogen";
+      }
+
       return {
-        activeKeyKind: "aistudio",
-        aiStudioKey: "",
-        agentPlatformKey: "",
-        model: "gemini-3.5-flash-lite",
-        projectId: ""
+        activeKeyKind,
+        aiStudioKey,
+        agentPlatformKey,
+        model,
+        projectId: parsed.projectId || "turing-outrider-509407-d7",
+        useWebSearch: Boolean(parsed.useWebSearch),
+        gemini4Migrated: true
       };
     }
 
@@ -505,8 +555,14 @@
         }
       }, [inputText]);
 
-      // 모달 및 과제별 온보딩 상태
+      // 모달 및 모델 카탈로그 상태 (mock-exam-app AISettingsModal.tsx 동일 구조)
+      const cachedCatalog = getCachedModelCatalog();
       const [modalConfig, setModalConfig] = useState(aiConfig);
+      const [showKey, setShowKey] = useState(false);
+      const [modelsList, setModelsList] = useState(cachedCatalog?.models || DEFAULT_MODELS);
+      const [catalogFetchedAt, setCatalogFetchedAt] = useState(cachedCatalog?.fetchedAt || null);
+      const [isLoadingModels, setIsLoadingModels] = useState(false);
+      const [modelError, setModelError] = useState("");
       const [testStatus, setTestStatus] = useState("idle");
       const [testMessage, setTestMessage] = useState("");
       const [customModel, setCustomModel] = useState("");
@@ -898,34 +954,101 @@
 
       // AI 설정 저장 (로컬 브라우저 + 메인 Agent 서버 중앙 설정 동시 저장 → 온보딩 서비스 다중 사용자 공유)
       const handleSaveConfig = async () => {
-        setAiConfig(modalConfig);
+        const normalizedConfig = {
+          ...modalConfig,
+          gemini4Migrated: true
+        };
+        setAiConfig(normalizedConfig);
         try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(modalConfig));
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizedConfig));
         } catch (e) {}
         try {
           await fetch("/api/ai-config", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(modalConfig)
+            body: JSON.stringify(normalizedConfig)
           });
         } catch (e) {}
         setIsModalOpen(false);
       };
 
-      // 키 연결 테스트
+      // Gemini ListModels API 기반 모델 목록 새로고침
+      const handleRefreshModels = async () => {
+        const activeKey = modalConfig.activeKeyKind === "agentplatform"
+          ? modalConfig.agentPlatformKey
+          : modalConfig.aiStudioKey;
+        if (modalConfig.activeKeyKind === "agentplatform") {
+          setModelError("Agent Platform 키는 모델 목록 조회(ListModels) 대신 기본 Gemini 4/3 목록을 사용하거나 하단에서 모델 ID를 직접 추가할 수 있습니다.");
+          return;
+        }
+        if (!activeKey || !activeKey.trim()) {
+          setModelError("AI Studio API Key를 먼저 입력해주세요.");
+          return;
+        }
+        setIsLoadingModels(true);
+        setModelError("");
+        try {
+          const res = await fetch("/api/models-catalog", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              apiKey: activeKey,
+              keyKind: modalConfig.activeKeyKind
+            })
+          });
+          const data = await res.json();
+          if (data.success && Array.isArray(data.models)) {
+            const normalized = data.models.map((m) => ({
+              id: m.id,
+              name: m.name || m.id,
+              desc: m.desc || m.description || "",
+              badge: m.badge || "Flash"
+            }));
+            setModelsList(normalized);
+            saveModelCatalog(normalized);
+            setCatalogFetchedAt(new Date().toISOString());
+          } else {
+            setModelError(data.message || "모델 목록을 가져오지 못했습니다.");
+          }
+        } catch (err) {
+          setModelError("모델 목록 조회 중 오류가 발생했습니다: " + err.message);
+        } finally {
+          setIsLoadingModels(false);
+        }
+      };
+
+      // 목록에 없는 모델 ID 직접 추가 (mock-exam-app handleApplyManualModel)
+      const handleApplyManualModel = () => {
+        const id = customModel.trim();
+        if (!id) return;
+        if (!modelsList.some((m) => m.id === id)) {
+          setModelsList((prev) => [
+            { id, name: id, desc: "직접 입력한 모델 ID", badge: id.startsWith("gemini-4") ? "Gemini 4" : "직접 입력" },
+            ...prev
+          ]);
+        }
+        setModalConfig({ ...modalConfig, model: id });
+        setCustomModel("");
+      };
+
+      // 키 연결 테스트 (Vertex AI locations/global 및 반대편 키 종류 자동 감지 포함)
       const handleTestConnection = async () => {
         const activeKey = modalConfig.activeKeyKind === "agentplatform" 
           ? modalConfig.agentPlatformKey 
           : modalConfig.aiStudioKey;
 
-        if (!activeKey.trim()) {
+        if (!activeKey.trim() && modalConfig.activeKeyKind === "aistudio") {
           setTestStatus("error");
-          setTestMessage("API Key가 비어 있습니다. 키를 먼저 입력해주세요.");
+          setTestMessage("선택하신 AI Studio 키가 비어 있습니다. 해당 칸에 키를 입력하거나 Vertex AI / Agent Platform을 선택해주세요.");
           return;
         }
 
         setTestStatus("testing");
-        setTestMessage("Gemini 모델 호출 테스트 중...");
+        setTestMessage(
+          modalConfig.useWebSearch
+            ? `API 및 실시간 웹 검색(Search Grounding) 연결을 테스트하는 중... (${modalConfig.model})`
+            : `Gemini 모델(${modalConfig.model}) 연결을 테스트하는 중...`
+        );
 
         try {
           const res = await fetch("/api/probe-key", {
@@ -935,7 +1058,8 @@
               apiKey: activeKey,
               keyKind: modalConfig.activeKeyKind,
               model: modalConfig.model,
-              projectId: modalConfig.projectId
+              projectId: modalConfig.projectId,
+              useWebSearch: Boolean(modalConfig.useWebSearch)
             })
           });
           const data = await res.json();
@@ -944,7 +1068,7 @@
             setTestMessage(data.message);
           } else {
             setTestStatus("error");
-            setTestMessage("연결 실패: " + data.message);
+            setTestMessage(data.message || "연결 실패");
           }
         } catch (e) {
           setTestStatus("error");
@@ -1456,8 +1580,15 @@
                   
                   {/* Key Type Selection (AI Studio vs Vertex AI) */}
                   <div class="space-y-3">
-                    <label class="font-bold text-slate-800 flex items-center space-x-1.5">
+                    <label class="font-bold text-slate-800 flex items-center justify-between">
                       <span>🔑 Gemini API Key 종류 선택</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowKey(!showKey)}
+                        class="text-[11px] font-medium text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                      >
+                        {showKey ? "🙈 키 숨기기" : "👁️ 키 보기"}
+                      </button>
                     </label>
 
                     {/* AI Studio Slot */}
@@ -1467,22 +1598,26 @@
                           type="radio" 
                           name="key_kind" 
                           checked={modalConfig.activeKeyKind === 'aistudio'}
-                          onChange={() => setModalConfig({ ...modalConfig, activeKeyKind: 'aistudio' })}
+                          onChange={() => {
+                            setModalConfig({ ...modalConfig, activeKeyKind: 'aistudio' });
+                            setTestStatus('idle');
+                            setModelError('');
+                          }}
                           class="text-blue-600"
                         />
-                        <span class="font-bold text-slate-800">Google AI Studio (무료 쿼터 / Lite 추천)</span>
+                        <span class="font-bold text-slate-800">AI Studio</span>
+                        <span class="text-[11px] font-mono text-slate-500">generativelanguage.googleapis.com</span>
                         {modalConfig.activeKeyKind === 'aistudio' && (
-                          <span class="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-semibold">선택됨</span>
+                          <span class="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-semibold">사용 중</span>
                         )}
                       </label>
                       <input 
-                        type="password"
-                        placeholder="Google AI Studio 발급 키 (AIza... 또는 AQ...)"
+                        type={showKey ? "text" : "password"}
+                        placeholder="Google AI Studio에서 발급받은 키 (AIza... 또는 AQ...)"
                         value={modalConfig.aiStudioKey}
                         onChange={(e) => setModalConfig({ ...modalConfig, aiStudioKey: e.target.value })}
                         class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
                       />
-                      <p class="text-[11px] text-slate-500 mt-1">엔드포인트: generativelanguage.googleapis.com (gemini-3.5-flash-lite 최적화)</p>
                     </div>
 
                     {/* Vertex AI / Agent Platform Slot */}
@@ -1492,45 +1627,95 @@
                           type="radio" 
                           name="key_kind" 
                           checked={modalConfig.activeKeyKind === 'agentplatform'}
-                          onChange={() => setModalConfig({ ...modalConfig, activeKeyKind: 'agentplatform' })}
+                          onChange={() => {
+                            setModalConfig({ ...modalConfig, activeKeyKind: 'agentplatform' });
+                            setTestStatus('idle');
+                            setModelError('');
+                          }}
                           class="text-blue-600"
                         />
-                        <span class="font-bold text-slate-800">Vertex AI / Agent Platform (플래그십 Flash 지원)</span>
+                        <span class="font-bold text-slate-800">Agent Platform (Vertex AI)</span>
+                        <span class="text-[11px] font-mono text-slate-500">aiplatform.googleapis.com (locations/global)</span>
                         {modalConfig.activeKeyKind === 'agentplatform' && (
-                          <span class="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-semibold">선택됨</span>
+                          <span class="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-semibold">사용 중</span>
                         )}
                       </label>
                       <input 
-                        type="password"
-                        placeholder="Gemini Enterprise / Vertex AI 인가 키"
+                        type={showKey ? "text" : "password"}
+                        placeholder="Gemini Enterprise Agent Platform 인가 키 (비워두면 서버 Vertex AI ADC 자동 사용)"
                         value={modalConfig.agentPlatformKey}
                         onChange={(e) => setModalConfig({ ...modalConfig, agentPlatformKey: e.target.value })}
                         class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
                       />
-                      <div class="mt-2 flex items-center space-x-2">
-                        <input 
-                          type="text"
-                          placeholder="GCP Project ID (선택, 예: agentspace-475406)"
-                          value={modalConfig.projectId}
-                          onChange={(e) => setModalConfig({ ...modalConfig, projectId: e.target.value })}
-                          class="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
-                        />
-                      </div>
-                      <p class="text-[11px] text-slate-500 mt-1">엔드포인트: aiplatform.googleapis.com (gemini-3.8, 3.7, 3.6 flash 사용 가능)</p>
+                      {modalConfig.activeKeyKind === 'agentplatform' && (
+                        <div class="mt-2.5">
+                          <label class="block text-[11px] font-semibold text-slate-700 mb-1">GCP 프로젝트 ID (선택, locations/global 라우팅용)</label>
+                          <input 
+                            type="text"
+                            placeholder="예: turing-outrider-509407-d7 (비워두면 자동)"
+                            value={modalConfig.projectId}
+                            onChange={(e) => setModalConfig({ ...modalConfig, projectId: e.target.value })}
+                            class="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono"
+                          />
+                        </div>
+                      )}
+                      <p class="text-[11px] text-slate-500 mt-1.5">
+                        Gemini 4 모델(<code>gemini-4-hydrogen</code>, <code>gemini-4-argon</code>, <code>gemini-4-carbon</code>)은 <code>locations/global</code> 경로로 자동 호출됩니다. 어느 쪽 키인지 모르겠다면 아무 칸에 넣고 <strong>[연결 테스트]</strong>를 누르면 자동 판별해 안내합니다.
+                      </p>
                     </div>
+                  </div>
 
+                  {/* 응답 속도 및 실시간 웹 검색(Grounding) 모드 설정 */}
+                  <div class="space-y-2">
+                    <label class="font-bold text-slate-800 flex items-center space-x-1.5">
+                      <span>⚡ 응답 속도 및 실시간 웹 검색(Grounding) 모드</span>
+                    </label>
+                    <label class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start space-x-2.5 cursor-pointer hover:border-blue-300 transition">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(modalConfig.useWebSearch)}
+                        onChange={(e) => setModalConfig({ ...modalConfig, useWebSearch: e.target.checked })}
+                        class="mt-0.5 text-blue-600 rounded"
+                      />
+                      <div class="text-xs leading-relaxed">
+                        <p class="font-bold text-slate-800">기본 분석 시 Google 실시간 웹 검색(Search Grounding) 항상 사용</p>
+                        <p class="text-[11px] text-slate-500 mt-0.5">
+                          체크 해제(권장): <strong>⚡ 고속 분석 모드 (thinkingLevel: low)</strong>로 동작하며, Vertex AI / AI Studio의 <strong>429 Rate Limit(할당량 초과)</strong>을 예방합니다.
+                        </p>
+                      </div>
+                    </label>
                   </div>
 
                   {/* Model Selection List */}
                   <div class="space-y-3">
-                    <label class="font-bold text-slate-800 flex items-center justify-between">
-                      <span>🤖 추론 모델 선택</span>
-                      <span class="text-xs text-blue-600 font-mono font-normal">선택: {modalConfig.model}</span>
-                    </label>
+                    <div class="flex items-center justify-between">
+                      <label class="font-bold text-slate-800 flex items-center space-x-2">
+                        <span>🤖 검색 및 추론 AI 모델 선택</span>
+                        <button
+                          type="button"
+                          onClick={handleRefreshModels}
+                          disabled={isLoadingModels}
+                          class="text-[11px] font-medium bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-600 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                        >
+                          {isLoadingModels ? "⏳ 불러오는 중..." : "📥 목록 새로고침"}
+                        </button>
+                      </label>
+                      <span class="text-xs text-blue-600 font-mono font-semibold">선택: {modalConfig.model}</span>
+                    </div>
 
-                    <div class="grid grid-cols-1 gap-2 max-h-48 overflow-y-auto custom-scrollbar p-1">
-                      {DEFAULT_MODELS.map((m) => {
+                    <p class="text-[11px] text-slate-500">
+                      {catalogFetchedAt
+                        ? `API 조회 목록 ${modelsList.length}개 · ${new Date(catalogFetchedAt).toLocaleString('ko-KR')} 기준`
+                        : "Gemini 4 (Hydrogen · Argon · Carbon) 및 3.x 기본 목록을 표시 중입니다."}
+                    </p>
+                    {modelError && (
+                      <p class="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 px-3 py-1.5 rounded-lg">{modelError}</p>
+                    )}
+
+                    <div class="grid grid-cols-1 gap-2 max-h-52 overflow-y-auto custom-scrollbar p-1">
+                      {modelsList.map((m) => {
                         const isSelected = modalConfig.model === m.id;
+                        const isGemini4 = String(m.id).startsWith("gemini-4");
                         return (
                           <div 
                             key={m.id}
@@ -1549,11 +1734,15 @@
                               />
                               <div>
                                 <p class="font-bold text-xs text-slate-800">{m.name}</p>
-                                <p class="text-[11px] text-slate-500">{m.desc}</p>
+                                <p class="text-[11px] text-slate-500">{m.desc || m.description}</p>
                               </div>
                             </div>
-                            <span class={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
-                              m.badge === '추천' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'
+                            <span class={`text-[10px] px-2 py-0.5 rounded-full font-semibold shrink-0 ml-2 ${
+                              isGemini4
+                                ? 'bg-indigo-100 text-indigo-700 border border-indigo-200'
+                                : m.badge === '추천'
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : 'bg-slate-100 text-slate-600'
                             }`}>
                               {m.badge}
                             </span>
@@ -1566,21 +1755,24 @@
                     <div class="flex items-center space-x-2 pt-1">
                       <input 
                         type="text"
-                        placeholder="목록에 없는 모델 ID 직접 입력 (예: gemini-3.9-flash)"
+                        placeholder="목록에 없는 모델 ID 직접 입력 (예: gemini-4-hydrogen)"
                         value={customModel}
                         onChange={(e) => setCustomModel(e.target.value)}
-                        class="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-xs"
-                      />
-                      <button 
-                        onClick={() => {
-                          if (customModel.trim()) {
-                            setModalConfig({ ...modalConfig, model: customModel.trim() });
-                            setCustomModel("");
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleApplyManualModel();
                           }
                         }}
-                        class="bg-slate-800 hover:bg-slate-700 text-white text-xs px-3 py-2 rounded-lg"
+                        class="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono"
+                      />
+                      <button 
+                        type="button"
+                        onClick={handleApplyManualModel}
+                        disabled={!customModel.trim()}
+                        class="bg-slate-800 hover:bg-slate-700 disabled:bg-slate-300 text-white text-xs px-3.5 py-2 rounded-lg font-medium transition"
                       >
-                        적용
+                        추가
                       </button>
                     </div>
                   </div>

@@ -7,6 +7,7 @@ from typing import Dict, Any, Optional, List
 
 from .outline_client import OutlineClient, detect_project_scope
 from .firestore_client import FirestoreClient
+from .gemini_client import GeminiClient, DEFAULT_GCP_PROJECT
 from .session_store import SessionStore
 from .subagents import (
     IntentRouter,
@@ -52,14 +53,15 @@ class DocumentGenAgent:
         ).strip()
         default_kind = os.getenv(
             "GEMINI_KEY_KIND",
-            "agentplatform" if default_key.startswith("AQ.") else "aistudio"
+            "aistudio" if default_key.startswith("AIza") else "agentplatform"
         )
         default_cfg = {
             "activeKeyKind": default_kind,
             "aiStudioKey": default_key if default_kind == "aistudio" else "",
             "agentPlatformKey": default_key if default_kind == "agentplatform" else "",
-            "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-            "projectId": os.getenv("GOOGLE_CLOUD_PROJECT", os.getenv("FIRESTORE_PROJECT_ID", "")),
+            "model": os.getenv("GEMINI_MODEL", "gemini-4-hydrogen"),
+            "projectId": os.getenv("GOOGLE_CLOUD_PROJECT", os.getenv("FIRESTORE_PROJECT_ID", DEFAULT_GCP_PROJECT)),
+            "useWebSearch": False,
         }
         try:
             if os.path.isfile(AI_CONFIG_FILE):
@@ -86,20 +88,15 @@ class DocumentGenAgent:
     def get_public_ai_config(self) -> Dict[str, Any]:
         """메인 Agent 상태 표시용 요약 정보를 반환합니다."""
         cfg = self.server_ai_config or {}
-        kind = cfg.get("activeKeyKind", "aistudio")
+        kind = cfg.get("activeKeyKind", "agentplatform")
         active_key = cfg.get("agentPlatformKey") if kind == "agentplatform" else cfg.get("aiStudioKey")
         if not active_key:
-            active_key = (
-                os.getenv("GEMINI_API_KEY")
-                or os.getenv("GOOGLE_API_KEY")
-                or os.getenv("VERTEX_GEMINI_API_KEY")
-                or os.getenv("VERTEX_API_KEY")
-                or ""
-            ).strip()
+            active_key = GeminiClient.resolve_api_key("")
         return {
             "activeKeyKind": kind,
-            "model": cfg.get("model", "gemini-3.5-flash-lite"),
-            "projectId": cfg.get("projectId", ""),
+            "model": cfg.get("model", "gemini-4-hydrogen"),
+            "projectId": cfg.get("projectId", DEFAULT_GCP_PROJECT),
+            "useWebSearch": bool(cfg.get("useWebSearch", False)),
             "hasServerApiKey": bool(active_key),
         }
 
@@ -113,14 +110,14 @@ class DocumentGenAgent:
 
         client_key = (c_cfg.get("apiKey") or "").strip()
         if client_key:
-            # 메인 Agent UI에서 유효한 키가 전달되면 서버 중앙 설정에도 동기화하여 온보딩 사용자들이 공유할 수 있게 함
-            kind = c_cfg.get("activeKeyKind") or srv.get("activeKeyKind", "aistudio")
+            kind = c_cfg.get("activeKeyKind") or srv.get("activeKeyKind", "agentplatform")
             updated = {
                 "activeKeyKind": kind,
                 "aiStudioKey": client_key if kind == "aistudio" else srv.get("aiStudioKey", ""),
                 "agentPlatformKey": client_key if kind == "agentplatform" else srv.get("agentPlatformKey", ""),
-                "model": c_cfg.get("model") or srv.get("model", "gemini-3.5-flash-lite"),
-                "projectId": c_cfg.get("projectId") or srv.get("projectId", ""),
+                "model": c_cfg.get("model") or srv.get("model", "gemini-4-hydrogen"),
+                "projectId": c_cfg.get("projectId") or srv.get("projectId", DEFAULT_GCP_PROJECT),
+                "useWebSearch": bool(c_cfg.get("useWebSearch", srv.get("useWebSearch", False))),
             }
             if updated != srv:
                 self.save_server_ai_config(updated)
@@ -129,9 +126,10 @@ class DocumentGenAgent:
                 "model": updated["model"],
                 "activeKeyKind": kind,
                 "projectId": updated["projectId"],
+                "useWebSearch": updated["useWebSearch"],
             }
 
-        kind = srv.get("activeKeyKind", "aistudio")
+        kind = c_cfg.get("activeKeyKind") or srv.get("activeKeyKind", "agentplatform")
         srv_key = (
             srv.get("agentPlatformKey")
             if kind == "agentplatform"
@@ -139,9 +137,10 @@ class DocumentGenAgent:
         ) or ""
         return {
             "apiKey": srv_key.strip(),
-            "model": c_cfg.get("model") or srv.get("model", "gemini-3.5-flash-lite"),
+            "model": c_cfg.get("model") or srv.get("model", "gemini-4-hydrogen"),
             "activeKeyKind": kind,
-            "projectId": c_cfg.get("projectId") or srv.get("projectId", ""),
+            "projectId": c_cfg.get("projectId") or srv.get("projectId", DEFAULT_GCP_PROJECT),
+            "useWebSearch": bool(c_cfg.get("useWebSearch", srv.get("useWebSearch", False))),
         }
 
     @property
@@ -268,9 +267,10 @@ class DocumentGenAgent:
             return await self.history_subagent.handle(session, msg_clean, detected_project, ai_config=effective_cfg)
 
         api_key = (effective_cfg.get("apiKey") or "").strip()
-        model = effective_cfg.get("model") or "gemini-3.5-flash-lite"
-        key_kind = effective_cfg.get("activeKeyKind") or "aistudio"
-        project_id = effective_cfg.get("projectId") or ""
+        model = effective_cfg.get("model") or "gemini-4-hydrogen"
+        key_kind = effective_cfg.get("activeKeyKind") or "agentplatform"
+        project_id = effective_cfg.get("projectId") or DEFAULT_GCP_PROJECT
+        use_web_search = bool(effective_cfg.get("useWebSearch", False))
 
         is_plan_req = IntentRouter.is_work_plan_request(msg_clean, session)
         has_email_in_msg = IntentRouter.has_email(msg_clean)
@@ -321,6 +321,7 @@ class DocumentGenAgent:
                 key_kind=key_kind,
                 project_id=project_id,
                 intent_type=intent,
+                use_web_search=use_web_search,
             )
 
         # Route 3-A: 작업계획서 작성 요청 — 내용 없음(WORKPLAN_UNDERSPECIFIED) -> 필수 정보 입력 요청

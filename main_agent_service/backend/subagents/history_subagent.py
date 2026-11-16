@@ -113,8 +113,8 @@ class WorkPlanHistorySubAgent:
             session["firestore_docs"] = all_fs_docs
 
             api_key = (ai_config or {}).get("apiKey", "").strip()
-            model = (ai_config or {}).get("model", "gemini-3.5-flash-lite")
-            key_kind = (ai_config or {}).get("activeKeyKind", "aistudio")
+            model = (ai_config or {}).get("model", "gemini-4-hydrogen")
+            key_kind = (ai_config or {}).get("activeKeyKind", "agentplatform")
             project_id = (ai_config or {}).get("projectId", "")
             effective_key = GeminiClient.resolve_api_key(api_key)
 

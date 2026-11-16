@@ -99,6 +99,7 @@ class TechSupportQASubAgent:
         key_kind: str,
         project_id: str,
         intent_type: str = "HOWTO_TECH_QA",
+        use_web_search: bool = False,
     ) -> Dict[str, Any]:
         effective_key = GeminiClient.resolve_api_key(api_key)
 
@@ -245,10 +246,10 @@ class TechSupportQASubAgent:
                     fd["matched_excerpt"] = new_excerpt
 
         has_internal_data = bool(docs or firestore_docs)
-        needs_google_search = (
-            not has_internal_data
+        needs_google_search = bool(
+            use_web_search
+            or not has_internal_data
             or intent_type == "PRODUCT_GENERAL_QA"
-            or len(docs) + len(firestore_docs) <= 1
         )
 
         if has_internal_data:
