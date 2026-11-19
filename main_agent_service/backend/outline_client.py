@@ -140,11 +140,13 @@ def detect_all_project_scopes(text: str) -> List[str]:
     if not text:
         return []
     text_upper = text.upper()
+    # 파이썬 3 정규식에서 \b는 한글 음절도 단어 문자(\w)로 간주하므로
+    # 'scouter에는', 'dqa에서'처럼 뒤에 한글 조사가 바로 붙어도 인식되도록 영숫자 경계 lookaround 사용
     patterns = [
-        ("DQA", r'\bDQA\b|디큐에이|BIGDATA-DQA|SEC-DQA|\bDQA-[DPS]-'),
-        ("SCOUTER", r'\bSCOUTER\b|스카우터|\bSCOUTER-'),
-        ("DHS", r'\bDHS\b|디에이치에스|\bDHS-'),
-        ("BDA", r'\bBDA\b|비디에이|BIGDATA-SA|\bSA-[DPS]-'),
+        ("DQA", r'(?<![A-Z0-9])DQA(?![A-Z0-9])|디큐에이|BIGDATA-DQA|SEC-DQA'),
+        ("SCOUTER", r'(?<![A-Z0-9])SCOUTER(?![A-Z0-9])|스카우터'),
+        ("DHS", r'(?<![A-Z0-9])DHS(?![A-Z0-9])|디에이치에스'),
+        ("BDA", r'(?<![A-Z0-9])BDA(?![A-Z0-9])|비디에이|BIGDATA-SA|(?<![A-Z0-9])SA-[DPS]-'),
     ]
     found_with_pos = []
     for proj_name, pat in patterns:
@@ -200,12 +202,13 @@ SEARCH_STOP_WORDS = {
     "알려줘요", "알려주세요", "확인해줘", "확인해줘요", "확인해주세요", "확인", "변경해줘", "변경해줘요",
     "변경하", "변경하는", "변경", "바꿔줘", "바꿔줘요", "수정해줘", "수정해줘요", "추가해줘", "추가해줘요",
     "어떻게", "해야되나요", "해야되는지", "해야하나요", "해야하는지", "해야", "되나요", "되는지", "하나요", "하는지",
-    "필요없나요", "필요한가요", "필요한지", "필요해", "필요", "있나요", "없나요", "인가요", "건가요", "까요", "나요",
+    "필요없나요", "필요한가요", "필요한지", "필요해", "필요", "있나요", "없나요", "있는지", "없는지", "인가요", "건가요", "까요", "나요",
     "무엇인가요", "뭔가요", "무슨", "어떤", "정보가", "정보", "해줘", "해줘요", "해주세요", "요청", "관련", "대해", "대한",
+    "사용이력", "이력", "사용내역", "내역", "사용여부", "사용중", "사용", "여부",
     "할", "때", "시", "경우", "문의", "질문", "설명해줘", "설명", "방법", "절차", "가이드", "런북", "문서",
     "유사하게", "비슷하게", "참고해서", "참고하여", "기반으로", "바탕으로", "아래", "내용", "위", "중", "에서", "그리고", "그", "이", "저",
     "대상", "프로젝트", "프로젝트간", "프로젝트는", "프로젝트인데요", "작업일시", "일시", "일정", "내일", "오늘", "모레", "시간",
-    "오전", "오후", "추가로", "추가", "수준", "가능한지", "가능할지", "가능한가요", "가능할까요", "가능여부", "가능", "여부",
+    "오전", "오후", "추가로", "추가", "수준", "가능한지", "가능할지", "가능한가요", "가능할까요", "가능여부", "가능",
     "궁금합니다", "궁금해요", "궁금하네요", "궁금", "부탁드립니다", "부탁", "감사합니다", "안녕하세요",
     "DQA", "SCOUTER", "DHS", "BDA", "스카우터", "디큐에이", "디에이치에스", "비디에이",
 }
@@ -224,11 +227,9 @@ def extract_search_keywords(text: str) -> List[str]:
 
         # 한글 조사/어미 제거
         cleaned = tok
-        for suffix in ("인데요", "인데", "에서는", "에서", "으로", "에게", "하는", "할", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만"):
+        for suffix in ("인데요", "인데", "에서는", "에서는", "으로는", "에는", "에도", "에서", "으로", "에게", "하는", "할", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만"):
             if len(cleaned) > len(suffix) + 1 and cleaned.endswith(suffix):
-                stem = cleaned[:-len(suffix)]
-                if stem not in SEARCH_STOP_WORDS:
-                    cleaned = stem
+                cleaned = cleaned[:-len(suffix)]
                 break
 
         if cleaned.isdigit() or cleaned.upper() in SEARCH_STOP_WORDS or cleaned in SEARCH_STOP_WORDS:
@@ -1659,13 +1660,24 @@ class OutlineClient:
                                 continue
                             effective_proj = target_project
                         else:
-                            effective_proj = target_project or doc_proj
+                            # strict_project_filter=False 여도 문서 자체의 실제 과제 태그(doc_proj)를 유지하여
+                            # 타 과제(예: DQA) 문서가 질문 과제(예: SCOUTER)로 둔갑하지 않도록 보장
+                            effective_proj = doc_proj
 
                         # 문서 연관도 정밀 스코어링 (고신호 기술 식별자 vs 일반 운영 어휘 차등 가중치)
                         title_lower = title.lower()
                         content_lower = content.lower()
                         rel_score = 0.0
                         matched_high_signal = 0
+
+                        if target_project:
+                            tp_low = target_project.lower()
+                            if doc_proj == target_project or tp_low in title_lower:
+                                rel_score += 12.0
+                            elif tp_low in content_lower:
+                                rel_score += 5.0
+                            elif doc_proj in ("DQA", "DHS", "SCOUTER", "BDA") and doc_proj != target_project:
+                                rel_score -= 10.0
 
                         for kw in expanded_scoring_kws:
                             kw_l = kw.lower()

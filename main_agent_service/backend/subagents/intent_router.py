@@ -28,12 +28,32 @@ class IntentRouter:
             return False
         if any(k in msg for k in ["작성", "만들어", "생성", "써줘", "바탕으로", "설명", "온보딩", "인수인계", "아키텍처", "업무 파악", "신규 인력"]):
             return False
-        has_list_word = any(k in msg for k in ["목록", "리스트", "최근", "내역", "이력", "조회"])
+
+        msg_l = msg.lower()
+        has_explicit_list_noun = any(k in msg for k in ["목록", "리스트"])
+
+        # 기술/제품 사용 여부 확인('nginx 사용이력이 있는지 확인해줘요'), 원인/방법 질문은 목록 조회가 아닌 Q&A로 라우팅
+        qa_verification_markers = [
+            "있는지", "없는지", "있나요", "없나요", "인가요", "되나요", "되는지",
+            "가능한지", "가능한가요", "사용이력", "사용 이력", "사용내역", "사용 내역",
+            "사용여부", "사용 여부", "사용중", "사용 중", "이유", "원인", "왜",
+            "에러", "오류", "장애", "어떻게", "방법", "절차",
+        ]
+        if not has_explicit_list_noun and any(m in msg_l for m in qa_verification_markers):
+            return False
+
         has_period_work_summary = (
             any(p in msg for p in ["이번주", "이번 주", "금주", "지난주", "지난 주", "전주", "이번달", "이번 달", "당월", "오늘", "금일", "어제"])
             and any(w in msg for w in ["작업", "내역", "이력", "현황", "요약", "정리", "업무", "진행"])
         )
-        return has_list_word or has_period_work_summary
+
+        # '이력', '내역', '최근', '조회'는 작업계획서/티켓/작업이력 조회 맥락일 때만 목록 조회로 인식
+        has_workplan_history_req = (
+            any(k in msg for k in ["최근", "내역", "이력", "조회"])
+            and any(t in msg for t in ["작업계획서", "작업 계획서", "계획서", "티켓", "작업 내역", "작업내역", "작업 이력", "작업이력", "운영 이력", "운영이력", "운영 내역", "운영내역", "작업 건"])
+        )
+
+        return has_explicit_list_noun or has_period_work_summary or has_workplan_history_req
 
     @classmethod
     def is_onboarding_query(cls, msg: str) -> bool:
@@ -172,14 +192,13 @@ class IntentRouter:
 
         # 직전 턴에서 에이전트가 기술 질문에 답변한 뒤 "작업계획서 작성이 필요하신가요?"라고 제안했고(pending_workplan_offer),
         # 사용자가 "네", "네 작성해주세요", "작성해줘", "만들어줘" 등으로 수락한 경우
+        # (주의: '네트워크', '예를 들어', '확인해줘요' 등 다른 질문/키워드에 포함된 부분일치는 제외)
         if session and session.get("pending_workplan_offer") and len(msg_s) <= 50:
-            affirmative_markers = [
-                "네", "예", "응", "좋아요", "좋습니다", "그래", "그렇게",
-                "작성해", "만들어", "생성해", "뽑아줘", "부탁해", "부탁드",
-            ]
+            is_short_yes = bool(re.match(r'^(?:네|예|응|좋아요|좋습니다|그래요?)(?:[\s,.!]|$)', msg_s))
+            has_create_intent = any(k in msg_s for k in ["작성해", "만들어", "생성해", "뽑아줘", "부탁해", "부탁드"])
             negative_markers = ["아니", "아뇨", "괜찮", "필요없", "필요 없", "됐어", "나중에"]
-            if any(a in msg_s for a in affirmative_markers) and not any(n in msg_s for n in negative_markers):
-                if "?" not in msg_s and not any(q in msg_s for q in ["어떻게", "뭔가요", "무엇", "왜", "가능한지", "궁금"]):
+            if (is_short_yes or has_create_intent) and not any(n in msg_s for n in negative_markers):
+                if "?" not in msg_s and not cls.is_howto_or_question(msg_s):
                     return True
 
         return False
@@ -203,11 +222,12 @@ class IntentRouter:
         question_markers = [
             "?", "어떻게", "방법", "절차", "설명해줘", "설명해주세요", "설명해", "알려줘", "알려주세요",
             "알려", "필요없나요", "필요한가요", "필요한지", "필요해", "뭔가요", "무엇인가요", "무엇인지",
-            "인가요", "건가요", "나요", "까요", "할까요", "될까요", "맞나요", "있나요", "없나요",
+            "인가요", "건가요", "나요", "까요", "할까요", "될까요", "맞나요", "있나요", "없나요", "있는지", "없는지",
             "왜", "차이", "뭐야", "뭔지", "어떤 정보", "해야되는지", "해야되나요", "해야하나요", "하는지",
             "에러", "오류", "안되는데", "안됩니다", "연결이 안", "이유", "원인", "가이드",
             "궁금합니다", "궁금해요", "궁금하네요", "궁금", "가능한지", "가능할지", "가능한가요", "가능할까요",
-            "가능여부", "가능 여부", "되나요", "되는지", "될지", "문의", "질문", "알고 싶", "확인 부탁", "혹시",
+            "가능여부", "가능 여부", "되나요", "되는지", "될지", "문의", "질문", "알고 싶", "확인 부탁", "확인해", "혹시",
+            "사용이력", "사용 이력", "사용여부", "사용 여부",
         ]
         return any(m in msg for m in question_markers)
 
@@ -475,6 +495,7 @@ class IntentRouter:
 
         # 질문/문의 메시지에 구체적인 대상 프로젝트/리소스/권한 명세가 함께 포함되어 있다면
         # 먼저 질문에 답변한 뒤 사용자가 '네 작업계획서 작성해줘'라고 할 때 즉시 활용할 수 있도록 초안 컨텍스트에 보관
+        session["pending_workplan_offer"] = False
         if completeness["level"] in ("SUFFICIENT", "PARTIAL") and len(completeness.get("provided_items", [])) >= 2:
             session["user_draft_text"] = msg_clean
             session["pending_workplan_offer"] = True

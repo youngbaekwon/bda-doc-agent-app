@@ -595,8 +595,14 @@
         const lineCount = text.split("\n").filter((l) => l.trim()).length;
         const isOnboarding = !["작성", "만들어", "생성", "엑셀"].some((k) => text.includes(k)) &&
           ["온보딩", "인수인계", "신규 인력", "업무 파악", "환경 세팅", "체크리스트", "아키텍처", "모니터링", "네이밍", "슬랙 채널", "IAM 그룹", "SLO"].some((k) => text.includes(k));
+        const hasExplicitListNoun = ["목록", "리스트"].some((k) => text.includes(k));
+        const isQaVerification = ["있는지", "없는지", "있나요", "없나요", "사용이력", "사용 이력", "사용내역", "사용 여부", "원인", "이유", "어떻게", "방법"].some((k) => text.includes(k));
+        const hasPeriodSummary = ["이번주", "이번 주", "금주", "지난주", "이번달", "오늘", "어제"].some((p) => text.includes(p)) &&
+          ["작업", "내역", "이력", "현황", "요약", "정리"].some((w) => text.includes(w));
+        const hasWorkplanHistory = ["최근", "내역", "이력", "조회"].some((k) => text.includes(k)) &&
+          ["작업계획서", "작업 계획서", "계획서", "티켓", "작업 내역", "작업 이력", "운영 이력"].some((t) => text.includes(t));
         const isList = !isOnboarding && lineCount < 4 && text.length < 120 &&
-          ["목록", "리스트", "최근", "내역", "이력", "조회"].some((k) => text.includes(k)) &&
+          (hasExplicitListNoun || (!isQaVerification && (hasPeriodSummary || hasWorkplanHistory))) &&
           !["작성", "만들어", "생성", "써줘", "바탕으로"].some((k) => text.includes(k));
         const isPlan = lineCount >= 4 ||
           (["작업계획서", "작업 계획서", "계획서", "엑셀"].some((k) => text.includes(k)) &&
