@@ -8,7 +8,7 @@ import subprocess
 from typing import Dict, Any, List, Optional
 import httpx
 from dotenv import load_dotenv
-from .outline_client import detect_project_scope, extract_search_keywords
+from .outline_client import detect_project_scope, detect_all_project_scopes, extract_search_keywords, SEARCH_STOP_WORDS
 
 load_dotenv()
 
@@ -237,27 +237,28 @@ class FirestoreClient:
 
         if missing_channels:
             col = db.collection(self.collection_name)
-            # Firestore 'in' 필터는 최대 10개까지 지원
-            batch_channels = missing_channels[:10]
-            try:
-                query_ref = col.where(
-                    filter=FieldFilter("channel", "in", batch_channels)
-                ).select(
-                    ["channel", "author", "created_at", "summary", "text", "reply_count", "thread_ts"]
-                )
-                grouped: Dict[str, List[Dict[str, Any]]] = {ch: [] for ch in batch_channels}
-                for doc in query_ref.stream():
-                    d = doc.to_dict()
-                    d["id"] = doc.id
-                    ch_name = d.get("channel", "")
-                    if ch_name in grouped:
-                        grouped[ch_name].append(d)
+            # Firestore 'in' 필터는 최대 10개까지 지원하므로 10개씩 분할 조회
+            for i in range(0, len(missing_channels), 10):
+                batch_channels = missing_channels[i:i + 10]
+                try:
+                    query_ref = col.where(
+                        filter=FieldFilter("channel", "in", batch_channels)
+                    ).select(
+                        ["channel", "author", "created_at", "summary", "text", "reply_count", "thread_ts"]
+                    )
+                    grouped: Dict[str, List[Dict[str, Any]]] = {ch: [] for ch in batch_channels}
+                    for doc in query_ref.stream():
+                        d = doc.to_dict()
+                        d["id"] = doc.id
+                        ch_name = d.get("channel", "")
+                        if ch_name in grouped:
+                            grouped[ch_name].append(d)
 
-                for ch_name, ch_docs in grouped.items():
-                    self._channel_cache[ch_name] = (now, ch_docs)
-                    results.extend(ch_docs)
-            except Exception as e:
-                logger.warning("Firestore 채널(%s) 조회 오류: %s", batch_channels, e)
+                    for ch_name, ch_docs in grouped.items():
+                        self._channel_cache[ch_name] = (now, ch_docs)
+                        results.extend(ch_docs)
+                except Exception as e:
+                    logger.warning("Firestore 채널(%s) 조회 오류: %s", batch_channels, e)
 
         return results
 
@@ -364,24 +365,48 @@ class FirestoreClient:
         query: str,
         project_scope: Optional[str] = None,
         limit: int = 4,
+        semantic_keywords: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         사용자 질문 또는 작업계획서 요청에 대해 Firestore(`slack_embeddings`)에서
         가장 연관도 높은 사내 슬랙 스레드/운영 이력을 검색하여 반환합니다.
         """
-        scoped_project = project_scope or detect_project_scope(query)
-        target_channels = list(PROJECT_OPS_CHANNELS.get(scoped_project or "", DEFAULT_COMMON_CHANNELS))
+        mentioned_projects = detect_all_project_scopes(query or "")
+        scoped_project = project_scope or (mentioned_projects[0] if mentioned_projects else None)
+        target_projects: List[str] = []
+        if scoped_project:
+            target_projects.append(scoped_project)
+        for p in mentioned_projects:
+            if p not in target_projects:
+                target_projects.append(p)
+
+        target_channels: List[str] = []
+        for tp in target_projects:
+            for ch in PROJECT_OPS_CHANNELS.get(tp, []):
+                if ch not in target_channels:
+                    target_channels.append(ch)
+        if not target_channels:
+            target_channels = list(DEFAULT_COMMON_CHANNELS)
 
         # 알람/장애/메모리/OOM 관련 키워드가 있으면 알람 채널도 후보에 추가
         q_lower = (query or "").lower()
-        if scoped_project == "DQA" and any(k in q_lower for k in ["알람", "장애", "에러", "oom", "메모리", "실패", "alert"]):
-            target_channels.extend(["dqa-gcp-alarm", "dqa-profile-alarm"])
-        if any(k in q_lower for k in ["grafana", "그라파나", "datasource", "데이터소스", "argocd", "jenkins", "keycloak", "교차"]):
+        sem_joined = " ".join(str(x).lower() for x in (semantic_keywords or []))
+        combined_q_lower = f"{q_lower} {sem_joined}"
+
+        if "DQA" in target_projects and any(k in combined_q_lower for k in ["알람", "장애", "에러", "oom", "메모리", "실패", "alert"]):
+            for ach in ("dqa-gcp-alarm", "dqa-profile-alarm"):
+                if ach not in target_channels:
+                    target_channels.append(ach)
+        if any(k in combined_q_lower for k in ["grafana", "그라파나", "datasource", "데이터소스", "argocd", "jenkins", "keycloak", "교차"]):
             for shared_ch in ("sadmin", "cloit-in-devops"):
                 if shared_ch not in target_channels:
                     target_channels.append(shared_ch)
-        # 보안 취약점(CVE, Brotli, OpenJDK, Node.js, WAF 등)은 전사 공통 대응 이슈이므로 DQA/DHS/공통 운영 채널을 함께 탐색
-        if any(k in q_lower for k in ["취약점", "보안취약점", "cve", "보안", "패치", "waf", "armor", "brotli", "openjdk", "nodejs", "node.js", "bun", "node2shell"]):
+        # 보안/취약점(CVE, Brotli, OpenJDK, Node.js, WAF 등)은 전사 공통 대응 이슈이므로 DQA/DHS/공통 운영 채널을 함께 탐색
+        is_security_topic = any(
+            k in combined_q_lower
+            for k in ["취약점", "보안취약점", "cve", "보안", "패치", "정보보호", "보안점검", "모의해킹", "원격코드", "waf", "armor", "brotli", "openjdk", "nodejs", "node.js", "bun", "node2shell"]
+        )
+        if is_security_topic:
             for vuln_ch in ("dqa_bespin_ops", "dhs-op", "dhs-jira-noti", "dqa-mits", "sadmin", "cloit-in-devops"):
                 if vuln_ch not in target_channels:
                     target_channels.append(vuln_ch)
@@ -396,12 +421,23 @@ class FirestoreClient:
                 keywords.append(kl)
             if "보안취약점" in kl and "취약점" not in keywords:
                 keywords.append("취약점")
-        # 원본 쿼리에서 BDP 티켓 번호나 주요 영문 토큰 보강
+        # 원본 쿼리에서 BDP 티켓 번호나 주요 영문 토큰 보강 (일반 불용어 제외)
         extra_tokens = re.findall(r'[A-Za-z0-9_-]{3,}', query or "")
         for tok in extra_tokens:
             tl = tok.lower()
-            if tl not in keywords and tl not in ("dqa", "scouter", "dhs", "bda"):
+            if tl not in keywords and tl not in ("dqa", "scouter", "dhs", "bda") and tl not in SEARCH_STOP_WORDS and tok.upper() not in SEARCH_STOP_WORDS:
                 keywords.append(tl)
+
+        # 의미 확장 키워드(semantic_terms): 질문 단어와 달라도 본문 맥락에 등장하는 연관 기술/보안 어휘
+        semantic_terms: List[str] = []
+        for sk in (semantic_keywords or []):
+            for sub in re.findall(r'[A-Za-z0-9가-힣._-]+', str(sk).lower()):
+                if len(sub) >= 2 and sub not in keywords and sub not in semantic_terms and sub not in SEARCH_STOP_WORDS and sub not in ("dqa", "scouter", "dhs", "bda"):
+                    semantic_terms.append(sub)
+        if is_security_topic:
+            for sec_syn in ("보안", "보안패치", "보안조치", "보안점검", "cve-", "패치", "정보보호", "원격코드", "취약점", "조치"):
+                if sec_syn not in keywords and sec_syn not in semantic_terms:
+                    semantic_terms.append(sec_syn)
 
         low_signal_fs_kws = {
             "접근", "권한", "설정", "변경", "연동", "조회", "읽기", "쓰기", "생성", "삭제", "부여",
@@ -409,7 +445,8 @@ class FirestoreClient:
             "dev", "stg", "prd", "prod", "gcp", "aws", "roles", "role", "bq",
         }
 
-        embed_query_text = " ".join(([scoped_project] if scoped_project else []) + domain_tokens + kw_list) if (domain_tokens or kw_list) else (query or "")
+        embed_parts = target_projects + domain_tokens + kw_list + semantic_terms[:4]
+        embed_query_text = " ".join(embed_parts) if embed_parts else (query or "")
 
         # 1. 벡터 임베딩 & 운영 채널 문서 조회를 비동기 병렬 실행
         vec_task = asyncio.create_task(self.get_query_embedding(embed_query_text))
@@ -421,74 +458,126 @@ class FirestoreClient:
         if query_vec:
             vector_docs = await asyncio.to_thread(self._vector_search_sync, query_vec, max(limit * 4, 16))
 
-        # 2. 하이브리드 스코어링 (벡터 유사도 순위 + 키워드 매칭 + 스레드 댓글 가산점 + 최신성)
+        # 2. 하이브리드 스코어링 (키워드 정합성 + 의미 확장 매칭 + 과제 정합성 + 벡터 보조 + 댓글/최신성)
+        broad_kor_modifiers = {"조치", "점검", "패치", "보안", "취약점", "보안취약점", "대응", "업데이트", "적용", "방법"}
+        has_specific_kws = any(k not in low_signal_fs_kws and k not in broad_kor_modifiers for k in keywords)
+        target_proj_lows = [tp.lower() for tp in target_projects]
+        target_proj_channels_set = set()
+        for tp in target_projects:
+            target_proj_channels_set.update(PROJECT_OPS_CHANNELS.get(tp, []))
         scored_map: Dict[str, Dict[str, Any]] = {}
 
-        # (A) 벡터 검색 결과 반영
+        def _compute_doc_signal(doc_obj: Dict[str, Any]) -> tuple[float, int]:
+            text_lower = (doc_obj.get("text") or "").lower()
+            summary_lower = (doc_obj.get("summary") or "").lower()
+            matched_kws = [k for k in keywords if k in text_lower or k in summary_lower]
+            matched_sems = [sk for sk in semantic_terms if sk in text_lower or sk in summary_lower]
+            if not matched_kws and not matched_sems:
+                return 0.0, 0
+
+            kw_score = 0.0
+            for k in matched_kws:
+                is_high_signal = k not in low_signal_fs_kws and k not in broad_kor_modifiers and (len(k) >= 3 or "_" in k or "-" in k)
+                if "." in k or k.startswith("bdp-") or "_" in k or (k.count("-") >= 2 and len(k) >= 10):
+                    kw_score += 1.35
+                elif is_high_signal and re.match(r'^[a-z0-9-]+$', k):
+                    kw_score += 1.25 if k in summary_lower else 1.00
+                elif is_high_signal:
+                    kw_score += 0.75 if k in summary_lower else 0.55
+                elif k in broad_kor_modifiers:
+                    # 구체적 영문 솔루션명이 없는 순수 한글 주제 질의(예: '취약점 조치')일 때는 해당 어휘가 핵심 앵커 역할
+                    if has_specific_kws:
+                        kw_score += 0.35 if k in summary_lower else 0.25
+                    else:
+                        kw_score += 0.95 if k in summary_lower else 0.75
+                else:
+                    kw_score += 0.25 if k in summary_lower else 0.15
+
+            # 의미 확장 개념 매칭 가중치 ('취약점' 검색 시 '보안 패치', 'CVE-', '정보보호' 등 포함 스레드 구제)
+            for sk in matched_sems[:4]:
+                kw_score += 0.50 if sk in summary_lower else 0.35
+
+            if len(matched_kws) + len(matched_sems) >= 2:
+                kw_score += 0.25
+
+            # 질문에서 특정 과제(DQA/DHS/SCOUTER)를 지목한 경우 해당 과제 채널/본문 문서 우대
+            proj_bonus = 0.0
+            if target_proj_lows:
+                ch_name = doc_obj.get("channel", "")
+                if any(tpl in summary_lower or tpl in text_lower[:400] for tpl in target_proj_lows):
+                    proj_bonus += 0.30
+                elif ch_name in target_proj_channels_set:
+                    proj_bonus += 0.15
+
+            reply_cnt = int(doc_obj.get("reply_count") or 0)
+            reply_boost = min(0.35, reply_cnt * 0.04)
+
+            created_at = str(doc_obj.get("created_at") or "")
+            if created_at.startswith("2026-11"):
+                recency_boost = 0.80
+            elif created_at.startswith("2026"):
+                recency_boost = 0.45
+            elif created_at.startswith("2025"):
+                recency_boost = 0.18
+            else:
+                recency_boost = 0.0
+
+            is_daily_digest = "일일 모니터링" in summary_lower and reply_cnt == 0
+            digest_penalty = -0.50 if is_daily_digest else 0.0
+            return kw_score + proj_bonus + reply_boost + recency_boost + digest_penalty, len(matched_kws) + len(matched_sems)
+
+        # (A) 벡터 검색 결과 반영 (단순 벡터 유사도만으로 키워드 매칭 문서를 밀어내지 않도록 보조 가중치 부여)
         for item in vector_docs:
             doc_id = item.get("id", "")
             if not doc_id:
                 continue
             rank = item.get("_vector_rank", 10)
-            base_score = max(0.3, 1.0 - (rank * 0.04))
+            base_score = max(0.15, 0.45 - (rank * 0.02))
             ch = item.get("channel", "")
-            # 운영 논의 채널 가점, 단순 봇 알람 채널 감점
             if ch in target_channels:
-                base_score += 0.25
+                base_score += 0.10
             elif "alarm" in ch or "alert" in ch:
-                base_score -= 0.15
+                base_score -= 0.10
 
-            item["_score"] = base_score
+            doc_signal, match_cnt = _compute_doc_signal(item)
+            item["_score"] = base_score + doc_signal
+            item["_kw_matches"] = match_cnt
             scored_map[doc_id] = item
 
-        # (B) 운영 채널 문서 키워드 매칭 반영 (고신호 기술 식별자 vs 일반 어휘 차등 가중치)
+        # (B) 운영 채널 문서 키워드 매칭 반영
         for doc in channel_docs:
             doc_id = doc.get("id", "")
             if not doc_id:
                 continue
-            text_lower = (doc.get("text") or "").lower()
-            summary_lower = (doc.get("summary") or "").lower()
-
-            matched_kws = [k for k in keywords if k in text_lower]
-            if not matched_kws and doc_id not in scored_map:
-                continue
-
-            kw_score = 0.0
-            broad_kor_modifiers = {"조치", "점검", "패치", "보안", "취약점", "보안취약점", "대응", "업데이트", "적용", "방법"}
-            for k in matched_kws:
-                is_high_signal = k not in low_signal_fs_kws and k not in broad_kor_modifiers and (len(k) >= 3 or "_" in k or "-" in k)
-                # 도메인(예: play.google.com), 언더스코어/하이픈 포함 리소스명(예: dqa_service_logs, sec-dqa-analytics-dev), 티켓 번호 매칭 시 높은 가중치 부여
-                if "." in k or k.startswith("bdp-") or "_" in k or (k.count("-") >= 2 and len(k) >= 10):
-                    kw_score += 1.25
-                elif is_high_signal and re.match(r'^[a-z0-9-]+$', k):
-                    kw_score += 1.15 if k in summary_lower else 0.95
-                elif is_high_signal:
-                    kw_score += 0.65 if k in summary_lower else 0.45
-                else:
-                    kw_score += 0.25 if k in summary_lower else 0.15
-
-            # 스레드 댓글(실제 답변/조치 내역)이 달린 대화 우대
-            reply_cnt = int(doc.get("reply_count") or 0)
-            reply_boost = min(0.25, reply_cnt * 0.05)
-
-            # 최신성 가점 (2026년 대화 우대)
-            created_at = str(doc.get("created_at") or "")
-            recency_boost = 0.15 if created_at.startswith("2026") else (0.08 if created_at.startswith("2025") else 0.0)
-
-            total_score = kw_score + reply_boost + recency_boost
             if doc_id in scored_map:
-                scored_map[doc_id]["_score"] += total_score
-            elif total_score >= 0.25:
-                doc_copy = dict(doc)
-                doc_copy["_score"] = total_score
-                scored_map[doc_id] = doc_copy
+                # 이미 (A)에서 키워드 점수가 반영되었으므로 채널 일치 가점만 보정
+                continue
+            doc_signal, match_cnt = _compute_doc_signal(doc)
+            if match_cnt == 0 or doc_signal < 0.25:
+                continue
+            doc_copy = dict(doc)
+            doc_copy["_score"] = doc_signal
+            doc_copy["_kw_matches"] = match_cnt
+            scored_map[doc_id] = doc_copy
 
-        # 3. 점수순 정렬 및 상위 문서 포맷팅
+        # 3. 점수순 정렬 및 상위 문서 포맷팅 (특정 과제 미지정 전사 질의 시 채널 다양성 균형 적용)
         ranked = sorted(
             scored_map.values(),
             key=lambda x: (x.get("_score", 0.0), str(x.get("created_at", ""))),
             reverse=True
         )
+        if not target_projects and len(ranked) > limit:
+            diverse_ranked: List[Dict[str, Any]] = []
+            ch_counts: Dict[str, int] = {}
+            overflow_ranked: List[Dict[str, Any]] = []
+            for item in ranked:
+                ch_n = item.get("channel") or "unknown"
+                if ch_counts.get(ch_n, 0) < 2:
+                    diverse_ranked.append(item)
+                    ch_counts[ch_n] = ch_counts.get(ch_n, 0) + 1
+                else:
+                    overflow_ranked.append(item)
+            ranked = diverse_ranked + overflow_ranked
 
         formatted_docs: List[Dict[str, Any]] = []
         seen_summaries = set()
@@ -507,7 +596,7 @@ class FirestoreClient:
             reply_count = int(d.get("reply_count") or 0)
             proj = infer_project_from_channel(channel)
             full_clean = self.clean_slack_text(d.get("text") or "")
-            matched_excerpt = self.extract_thread_excerpt(full_clean, keywords, max_len=2000)
+            matched_excerpt = self.extract_thread_excerpt(full_clean, keywords + semantic_terms, max_len=2000)
 
             # 스레드 원문이 길 경우 앞부분(요청 개요) + 매칭된 핵심 댓글 구간을 함께 보존
             if len(full_clean) > 2500 and matched_excerpt and matched_excerpt not in full_clean[:2000]:

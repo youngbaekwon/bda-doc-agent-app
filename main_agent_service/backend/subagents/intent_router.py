@@ -1,7 +1,19 @@
 import re
+import json
+import asyncio
+import logging
 import datetime
 from typing import Dict, Any, Optional, List
-from ..outline_client import detect_project_scope, infer_gcp_project_from_text, extract_search_keywords
+from ..outline_client import (
+    detect_project_scope,
+    detect_all_project_scopes,
+    infer_gcp_project_from_text,
+    extract_search_keywords,
+    SEARCH_STOP_WORDS,
+)
+from ..gemini_client import GeminiClient
+
+logger = logging.getLogger(__name__)
 
 
 class IntentRouter:
@@ -31,6 +43,9 @@ class IntentRouter:
 
         msg_l = msg.lower()
         has_explicit_list_noun = any(k in msg for k in ["목록", "리스트"])
+        # '작업계획서 목록 말고 사례 알려줘' 등 부정 표현이 결합된 경우 목록 조회에서 제외
+        if re.search(r'(?:목록|리스트|계획서)\s*(?:이\s*)?(?:말고|아닌|아니고|제외)', msg):
+            return False
 
         # 기술/제품 사용 여부 확인('nginx 사용이력이 있는지 확인해줘요'), 원인/방법 질문은 목록 조회가 아닌 Q&A로 라우팅
         qa_verification_markers = [
@@ -532,6 +547,344 @@ class IntentRouter:
             "needs_google_search": True,
             "reason": "열린 자연어 기술/운영 질의응답 (사내 데이터 우선 검색 + 부족 시 Google 검색 자동 연동)"
         }
+
+    INTENT_LABELS: Dict[str, str] = {
+        "RESET": "세션 초기화",
+        "HISTORY_LIST": "작업계획서 목록 / 기간별 이력 요약",
+        "ONBOARDING_GUIDE": "신규 인력 온보딩 / 과제 종합 가이드",
+        "CONVERSATIONAL_ASSIST": "대화 맥락 정리 / 변환 · 일반 대화",
+        "PRODUCT_GENERAL_QA": "제품 / 기술 개념 설명",
+        "HOWTO_TECH_QA": "사내 운영 이력 · 기술 질의응답",
+        "WORKPLAN_UNDERSPECIFIED": "작업계획서 생성 (필수 정보 확인 필요)",
+        "WORKPLAN_PARTIAL_CONTENT": "작업계획서 생성 (보충 정보 확인 필요)",
+        "WORKPLAN_SUFFICIENT_CONTENT": "작업계획서 즉시 생성 (Excel)",
+    }
+
+    @staticmethod
+    def _parse_analyzer_json(raw_text: str) -> Optional[Dict[str, Any]]:
+        """의도 분석 LLM 응답에서 JSON 객체를 리스트 구조 손실 없이 파싱합니다."""
+        cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', (raw_text or "").strip(), flags=re.IGNORECASE)
+        for cand in (cleaned, re.sub(r',\s*([}\]])', r'\1', cleaned)):
+            try:
+                parsed = json.loads(cand)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        match = re.search(r'\{[\s\S]*\}', cleaned)
+        if match:
+            raw_obj = match.group(0)
+            for cand in (raw_obj, re.sub(r',\s*([}\]])', r'\1', raw_obj)):
+                try:
+                    parsed = json.loads(cand)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    pass
+        return None
+
+    @staticmethod
+    def _expand_semantic_concepts(text: str, keywords: List[str]) -> List[str]:
+        """질문 단어에 갇히지 않고 사내 슬랙·위키에서 함께 쓰이는 의미적 연관 개념(보안/네트워크/권한 등)을 확장합니다."""
+        combined = f"{text} {' '.join(keywords)}".lower()
+        expanded: List[str] = []
+
+        def add_terms(terms: List[str]) -> None:
+            for t in terms:
+                if t not in expanded:
+                    expanded.append(t)
+
+        if any(k in combined for k in ["취약점", "보안", "cve", "패치", "정보보호", "모의해킹", "원격코드", "waf", "armor"]):
+            add_terms(["보안", "보안 패치", "보안 조치", "보안점검", "CVE", "정보보호", "원격코드", "커널"])
+        if any(k in combined for k in ["java", "자바", "jdk", "jre", "openjdk", "런타임"]):
+            add_terms(["Java", "OpenJDK", "JDK", "원격코드", "Jenkins"])
+        if any(k in combined for k in ["nginx", "프록시", "proxy", "웹서버", "http/2", "timeout", "타임아웃"]):
+            add_terms(["proxy.conf", "nginx", "프록시", "egress", "방화벽"])
+        if any(k in combined for k in ["방화벽", "firewall", "포트", "port", "ip", "egress", "ingress"]):
+            add_terms(["방화벽", "firewall", "포트", "egress", "ingress"])
+        if any(k in combined for k in ["인증서", "ssl", "tls", "https", "만료"]):
+            add_terms(["인증서", "SSL", "TLS", "HTTPS"])
+        if any(k in combined for k in ["권한", "iam", "bigquery", "bq", "데이터셋", "dataset", "dataeditor", "dataviewer", "jobuser", "grafana", "그라파나"]):
+            add_terms(["IAM", "권한", "서비스 계정", "Service Account", "BigQuery", "VPC-SC", "데이터셋"])
+        if any(k in combined for k in ["gke", "kubernetes", "k8s", "pod", "파드", "클러스터", "노드", "커널", "재부팅"]):
+            add_terms(["GKE", "Pod", "클러스터", "노드", "커널", "업데이트"])
+        if any(k in combined for k in ["cloudsql", "alloydb", "postgres", "redis", "mysql", "db", "데이터베이스"]):
+            add_terms(["CloudSQL", "AlloyDB", "Redis", "버전업", "백업"])
+        if any(k in combined for k in ["jenkins", "argocd", "배포", "ci/cd", "파이프라인", "플러그인"]):
+            add_terms(["Jenkins", "ArgoCD", "배포", "플러그인", "업데이트"])
+        if any(k in combined for k in ["장애", "에러", "오류", "oom", "메모리", "알람", "모니터링", "지연"]):
+            add_terms(["장애", "OOM", "메모리", "알람", "모니터링", "로그"])
+        return expanded
+
+    @staticmethod
+    def _infer_question_type_rule(msg: str) -> str:
+        if any(k in msg for k in ["요청드립", "부탁드립", "부탁합니다", "필요합니다", "긴급조치", "현황 파악"]):
+            return "OPERATIONAL_REQUEST"
+        if any(k in msg for k in ["최근", "내역 정리", "이력 정리", "현황 정리", "요약해"]):
+            return "STATUS_DIGEST"
+        if any(k in msg for k in ["어떻게", "절차", "방법", "명령어", "가이드"]):
+            return "PROCEDURE_GUIDE"
+        if any(k in msg for k in ["제품", "개념", "차이", "장단점", "비교", "무엇인가요"]):
+            return "CONCEPT_COMPARISON"
+        return "TECH_INQUIRY"
+
+    @classmethod
+    def _build_rule_intent_result(
+        cls,
+        msg_clean: str,
+        session: Dict[str, Any],
+        analysis_mode: str = "rule_fallback",
+    ) -> Dict[str, Any]:
+        """규칙 기반 IntentRouter 판별 결과를 표준 의도 분석 스키마로 정규화합니다."""
+        rule_res = cls.classify_intent(msg_clean, session)
+        intent = rule_res.get("intent", "HOWTO_TECH_QA")
+        explicit_projects = detect_all_project_scopes(msg_clean)
+        contextual_q = cls.build_contextual_query(session, msg_clean)
+        raw_kws = extract_search_keywords(contextual_q)
+        semantic_queries = cls._expand_semantic_concepts(contextual_q, raw_kws)
+        proj_str = ", ".join(explicit_projects) if explicit_projects else (session.get("project_scope") or "사내 플랫폼")
+        intent_label = cls.INTENT_LABELS.get(intent, intent)
+        return {
+            **rule_res,
+            "intent_label": intent_label,
+            "question_type": cls._infer_question_type_rule(msg_clean),
+            "target_projects": explicit_projects,
+            "search_keywords": raw_kws[:6],
+            "semantic_queries": semantic_queries[:8],
+            "resolved_query": contextual_q,
+            "user_goal": f"{proj_str} 관련 '{msg_clean[:50]}' 요청 목적 달성 및 실무 근거 확인",
+            "answer_direction": f"단순 일반론 대신 사내 슬랙/위키의 {proj_str} 실제 이력과 연관 개념({', '.join(semantic_queries[:4]) or '핵심 주제'})을 중심으로 구체적으로 정리",
+            "is_followup": contextual_q != msg_clean,
+            "analysis_mode": analysis_mode,
+        }
+
+    @classmethod
+    async def analyze_intent_hybrid(
+        cls,
+        msg: str,
+        session: Dict[str, Any],
+        api_key: str = "",
+        model: str = "gemini-4-hydrogen",
+        key_kind: str = "agentplatform",
+        project_id: str = "",
+    ) -> Dict[str, Any]:
+        """
+        규칙 기반 Fast-Path와 경량 LLM(Gemini) 의미·맥락 분석을 결합한 하이브리드 의도 분석기입니다.
+        질문의 표면 단어만 추출하지 않고, 대화 전체 맥락·사용자 궁극적 목적(user_goal)·답변 방향(answer_direction)·
+        동의어/연관 개념(semantic_queries)까지 함께 분석합니다.
+        """
+        msg_clean = (msg or "").strip()
+        explicit_projects = detect_all_project_scopes(msg_clean)
+
+        # 1. 명확한 Fast-Path 분기 (지연 없이 즉시 판별)
+        if cls.is_reset_command(msg_clean):
+            return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fast_path")
+
+        if msg_clean.count("\n") >= 4 and (cls.is_explicit_runbook_paste(msg_clean) or cls.has_email(msg_clean)):
+            return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fast_path")
+
+        if session.get("pending_workplan_offer") and len(msg_clean) <= 20:
+            if re.match(r'^(?:네|예|응|좋아요|좋습니다|그래요?)(?:[\s,.!]|$)', msg_clean):
+                return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fast_path")
+
+        if session.get("state") == "AWAITING_INFO" and cls.has_email(msg_clean):
+            return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fast_path")
+
+        if any(k in msg_clean for k in ["목록", "리스트"]) and any(k in msg_clean for k in ["작업계획서", "작업 계획서", "계획서"]):
+            if not any(neg in msg_clean for neg in ["말고", "아닌", "아니고", "제외"]):
+                return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fast_path")
+
+        # 2. Gemini LLM 기반 전체 맥락·방향성·의미 확장 의도 분석
+        effective_key = GeminiClient.resolve_api_key(api_key)
+        if not effective_key:
+            return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fallback")
+
+        recent_turns = []
+        for h in (session.get("history") or [])[-6:]:
+            role = h.get("role", "user")
+            txt = re.sub(r'\s+', ' ', str(h.get("text") or "")).strip()[:450]
+            if txt:
+                recent_turns.append(f"- {role}: {txt}")
+        history_str = "\n".join(recent_turns) if recent_turns else "(없음)"
+
+        system_instruction = (
+            "당신은 사내 클라우드·빅데이터 플랫폼(DQA, DHS, SCOUTER, BDA/SA) AI 에이전트의 '심층 질문 의도·맥락 분석기'입니다.\n"
+            "*중요*: DQA, DHS, SCOUTER, BDA/SA는 모두 사내 운영 서비스/플랫폼 과제명입니다(예: DQA는 DAST가 아니며 사내 데이터 품질/분석 플랫폼이고, DHS는 사내 서비스 과제명입니다).\n"
+            "표면 단어만 기계적으로 쪼개지 말고, **대화 전체 맥락과 사용자가 실질적으로 원하는 목표·답변 방향성**, 그리고 **사내 슬랙/위키에 다른 표현으로 기록되어 있을 연관 개념**까지 종합 분석해 JSON으로만 출력하세요.\n\n"
+            "[의도 카테고리 (intent)]\n"
+            "1. HOWTO_TECH_QA: 사내 슬랙/위키 운영 이력·보안·취약점 조치 내역 확인, 특정 기술/서비스 사용 여부('~있는지'), 트러블슈팅, 원인/방법/절차 문의.\n"
+            "   *주의*: '사용이력', '조치 내역', '확인해줘', '목록 말고 사례 알려줘', '보안 관련 내용 찾아줘' 등은 HISTORY_LIST가 아니라 반드시 HOWTO_TECH_QA입니다.\n"
+            "2. PRODUCT_GENERAL_QA: 제품/솔루션/클라우드 서비스의 개념, 특징, 장단점, 비교 설명 요청.\n"
+            "3. HISTORY_LIST: 과거 '작업계획서 목록/리스트' 조회 또는 '이번주/지난주/오늘 등 특정 기간의 전반적인 작업 요약' 요청.\n"
+            "4. WORKPLAN_CREATE: 작업계획서(Excel) '작성/생성/수정'을 요청하거나, 직전 제안('작업계획서 작성이 필요하신가요?')을 수락한 경우.\n"
+            "   *주의*: '작업계획서 작성할 건 아니고...', '작성에 필요한 정보는 뭔가요?'는 WORKPLAN_CREATE가 아닙니다.\n"
+            "5. ONBOARDING_GUIDE: 신규 투입 인력 온보딩, 인수인계, 과제 전반 브리핑, Day-1 환경 세팅, 아키텍처/모니터링/IAM 그룹/슬랙 채널 종합 안내 요청.\n"
+            "6. CONVERSATIONAL_ASSIST: 외부/사내 재검색 없이 직전 대화 내용만 표 정리/공지문 변환/번역/코드 리뷰하거나 단순 인사·기능 문의할 때.\n\n"
+            "[JSON 출력 스키마]\n"
+            "{\n"
+            '  "intent": "HOWTO_TECH_QA | PRODUCT_GENERAL_QA | HISTORY_LIST | WORKPLAN_CREATE | ONBOARDING_GUIDE | CONVERSATIONAL_ASSIST",\n'
+            '  "question_type": "OPERATIONAL_REQUEST(권한 요청·긴급 점검·현황 파악 요청 등 실무 요청 전달형) | STATUS_DIGEST(최근 이슈·조치 내역 종합 정리) | TECH_INQUIRY(가능/사용 여부·원인·트러블슈팅) | PROCEDURE_GUIDE(설정/작업 방법·절차) | CONCEPT_COMPARISON(제품/개념 비교 설명)",\n'
+            '  "user_goal": "이전 대화 맥락과 발화를 종합했을 때 사용자가 실제로 해결·파악하려는 궁극적 목적 1문장",\n'
+            '  "answer_direction": "질문 의도와 question_type에 부합하는 최적의 답변 전략 1~2문장 (예: OPERATIONAL_REQUEST면 사내 기존 파악 현황·유사 처리 사례·담당자/티켓을 최우선 보고한 뒤 추가 필요 정보와 실행 점검 방법을 안내 / STATUS_DIGEST면 전사 과제별 최신 이력을 시간/주제순으로 균형 정리)",\n'
+            '  "target_projects": ["DQA", "DHS", "SCOUTER", "BDA 중 해당 과제만, 없으면 []"],\n'
+            '  "search_keywords": ["1차 핵심 기술/주제 검색어 2~4개. \'슬랙\', \'위키\', \'검색\', \'확인\', \'현황\', \'이력\', \'목록\', \'알려줘\' 등 메타 표현 제외"],\n'
+            '  "semantic_queries": ["표면 단어와 달라도 사내 문서/슬랙에 함께 등장하는 도메인별 의미 확장 검색어 3~6개 (보안: 보안 패치/CVE/정보보호, Java: OpenJDK/JDK/Jenkins, 권한: BigQuery/IAM/서비스계정/VPC-SC, 네트워크: proxy.conf/nginx/egress/방화벽, 인프라: GKE/Pod/커널 등)"],\n'
+            '  "resolved_query": "대명사/생략어와 맥락을 온전히 복원한 검색용 자연어 질의",\n'
+            '  "is_followup": true 또는 false,\n'
+            '  "needs_web_search": true 또는 false,\n'
+            '  "reason": "전체 맥락 기반 의도 판단 근거 한국어 1문장"\n'
+            "}"
+        )
+
+        user_prompt = (
+            f"[현재 세션 상태]\n"
+            f"- state: {session.get('state', 'IDLE')}\n"
+            f"- session_project_scope: {session.get('project_scope') or '미지정'}\n"
+            f"- pending_workplan_offer: {bool(session.get('pending_workplan_offer'))}\n"
+            f"- 최근 대화 맥락:\n{history_str}\n\n"
+            f"[현재 사용자 질문]\n\"{msg_clean}\""
+        )
+
+        # 의도 분석은 빠른 응답(1초 내외)을 위해 경량 고속 모델 사용 (gemini-4-*는 thinking 오버헤드로 20~30초 소요)
+        is_aistudio = (key_kind == "aistudio" and effective_key != "__VERTEX_ADC__")
+        if is_aistudio:
+            analyzer_model = model if "lite" in (model or "").lower() else "gemini-2.5-flash"
+        else:
+            analyzer_model = "gemini-3.5-flash-lite"
+
+        try:
+            raw_json = await asyncio.wait_for(
+                GeminiClient.generate_content(
+                    prompt=user_prompt,
+                    api_key=effective_key,
+                    model=analyzer_model,
+                    key_kind=key_kind,
+                    project_id=project_id,
+                    system_instruction=system_instruction,
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    use_google_search=False,
+                ),
+                timeout=5.5,
+            )
+            parsed = cls._parse_analyzer_json(raw_json)
+            if not parsed or not isinstance(parsed.get("intent"), str):
+                return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fallback")
+
+            raw_intent = parsed["intent"].strip().upper()
+            valid_projects = {"DQA", "DHS", "SCOUTER", "BDA"}
+            llm_projects = [
+                str(p).strip().upper()
+                for p in (parsed.get("target_projects") or [])
+                if str(p).strip().upper() in valid_projects
+            ]
+            # 메시지에 명시된 과제 태그는 누락되지 않도록 우선 보존
+            target_projects: List[str] = list(explicit_projects)
+            for lp in llm_projects:
+                if lp not in target_projects:
+                    target_projects.append(lp)
+
+            raw_llm_kws = parsed.get("search_keywords") or []
+            if isinstance(raw_llm_kws, str):
+                raw_llm_kws = [x.strip() for x in raw_llm_kws.split(",") if x.strip()]
+            clean_kws: List[str] = []
+            for k in raw_llm_kws:
+                ks = str(k).strip()
+                if len(ks) >= 2 and ks not in SEARCH_STOP_WORDS and ks.upper() not in valid_projects and ks not in clean_kws:
+                    clean_kws.append(ks)
+            for rk in extract_search_keywords(msg_clean):
+                # LLM이 이미 순수 검색어를 추출했다면, 영숫자 기술 식별자(예: nginx, CVE-..., BDP-...)만 보강하여 불필요한 한국어 잡음 유입 방지
+                if (not clean_kws or re.search(r'[A-Za-z0-9._-]', rk)) and rk not in clean_kws:
+                    clean_kws.append(rk)
+
+            raw_sem_kws = parsed.get("semantic_queries") or []
+            if isinstance(raw_sem_kws, str):
+                raw_sem_kws = [x.strip() for x in raw_sem_kws.split(",") if x.strip()]
+            semantic_queries: List[str] = []
+            for sk in raw_sem_kws:
+                sks = str(sk).strip()
+                if len(sks) >= 2 and sks not in SEARCH_STOP_WORDS and sks not in semantic_queries:
+                    semantic_queries.append(sks)
+            for rule_sk in cls._expand_semantic_concepts(msg_clean, clean_kws):
+                if rule_sk not in semantic_queries:
+                    semantic_queries.append(rule_sk)
+
+            resolved_query = str(parsed.get("resolved_query") or "").strip() or msg_clean
+            user_goal = str(parsed.get("user_goal") or "").strip()
+            answer_direction = str(parsed.get("answer_direction") or "").strip()
+            raw_qtype = str(parsed.get("question_type") or "").strip().upper().split("(")[0].strip()
+            valid_qtypes = {"OPERATIONAL_REQUEST", "STATUS_DIGEST", "TECH_INQUIRY", "PROCEDURE_GUIDE", "CONCEPT_COMPARISON"}
+            question_type = raw_qtype if raw_qtype in valid_qtypes else cls._infer_question_type_rule(msg_clean)
+            is_followup = bool(parsed.get("is_followup", False))
+            reason = str(parsed.get("reason") or "").strip() or "LLM 전체 맥락 기반 질문 의도 분석 완료"
+
+            # 명시적 작업계획서 생성/조회 안전 보정: LLM이 WORKPLAN_CREATE로 분류했을 때 충분성 평가 수행
+            if raw_intent == "WORKPLAN_CREATE":
+                session["pending_workplan_offer"] = False
+                completeness = cls.evaluate_workplan_completeness(msg_clean, session)
+                if completeness["level"] == "SUFFICIENT":
+                    mapped_intent = "WORKPLAN_SUFFICIENT_CONTENT"
+                elif completeness["level"] == "PARTIAL":
+                    mapped_intent = "WORKPLAN_PARTIAL_CONTENT"
+                else:
+                    mapped_intent = "WORKPLAN_UNDERSPECIFIED"
+                return {
+                    "intent": mapped_intent,
+                    "intent_label": cls.INTENT_LABELS.get(mapped_intent, mapped_intent),
+                    "completeness": completeness,
+                    "target_projects": target_projects,
+                    "search_keywords": clean_kws[:6],
+                    "semantic_queries": semantic_queries[:8],
+                    "resolved_query": resolved_query,
+                    "user_goal": user_goal,
+                    "answer_direction": answer_direction,
+                    "is_followup": is_followup,
+                    "needs_internal_search": False,
+                    "needs_google_search": False,
+                    "reason": reason,
+                    "analysis_mode": "llm_hybrid",
+                }
+
+            # AWAITING_INFO 상태에서 이메일 또는 필수 슬롯 입력 시 규칙 엔진 우선 존중
+            if session.get("state") == "AWAITING_INFO" and cls.has_email(msg_clean):
+                return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fast_path")
+
+            allowed_intents = {
+                "HISTORY_LIST",
+                "ONBOARDING_GUIDE",
+                "CONVERSATIONAL_ASSIST",
+                "PRODUCT_GENERAL_QA",
+                "HOWTO_TECH_QA",
+            }
+            mapped_intent = raw_intent if raw_intent in allowed_intents else "HOWTO_TECH_QA"
+
+            # 새로운 Q&A/이력/대화 전환 시 이전 턴의 작업계획서 제안 플래그 정리
+            session["pending_workplan_offer"] = False
+            if mapped_intent in ("HOWTO_TECH_QA", "PRODUCT_GENERAL_QA"):
+                completeness = cls.evaluate_workplan_completeness(msg_clean, session)
+                if completeness["level"] in ("SUFFICIENT", "PARTIAL") and len(completeness.get("provided_items", [])) >= 2:
+                    session["user_draft_text"] = msg_clean
+                    session["pending_workplan_offer"] = True
+
+            return {
+                "intent": mapped_intent,
+                "intent_label": cls.INTENT_LABELS.get(mapped_intent, mapped_intent),
+                "question_type": question_type,
+                "target_projects": target_projects,
+                "search_keywords": clean_kws[:6],
+                "semantic_queries": semantic_queries[:8],
+                "resolved_query": resolved_query,
+                "user_goal": user_goal,
+                "answer_direction": answer_direction,
+                "is_followup": is_followup,
+                "needs_internal_search": mapped_intent not in ("CONVERSATIONAL_ASSIST",),
+                "needs_google_search": bool(parsed.get("needs_web_search", mapped_intent == "PRODUCT_GENERAL_QA")),
+                "reason": reason,
+                "analysis_mode": "llm_hybrid",
+            }
+        except Exception as e:
+            logger.debug("LLM 하이브리드 의도 분석 실패 (규칙 기반 폴백): %s", e)
+            return cls._build_rule_intent_result(msg_clean, session, analysis_mode="rule_fallback")
 
     @staticmethod
     def build_contextual_query(session: Dict[str, Any], msg_clean: str) -> str:

@@ -27,8 +27,10 @@ class WorkPlanHistorySubAgent:
         msg_clean: str,
         detected_project: Optional[str] = None,
         ai_config: Optional[Dict[str, Any]] = None,
+        intent_info: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        target_projects = detect_all_project_scopes(msg_clean)
+        analyzed_projects = (intent_info or {}).get("target_projects") or []
+        target_projects = analyzed_projects or detect_all_project_scopes(msg_clean)
         if not target_projects:
             fallback_proj = detected_project or session.get("project_scope") or "DQA"
             target_projects = [fallback_proj]
@@ -43,6 +45,7 @@ class WorkPlanHistorySubAgent:
             or any(k in msg_clean for k in ["요약", "정리", "현황", "이번주", "이번 주", "금주", "지난주", "이번달", "오늘"])
         )
 
+        intent_reason = (intent_info or {}).get("reason") or ""
         # 1. 기간별 / 다중 과제 작업 내역 통합 요약 모드 (Outline 작업계획서 + Firestore 슬랙 운영 채널 통합)
         if is_summary_mode and self.firestore is not None:
             proj_label_str = ", ".join(target_projects)
@@ -51,13 +54,18 @@ class WorkPlanHistorySubAgent:
             fallback_start = period_info["fallback_start_date"]
             end_date = period_info["end_date"]
 
+            step1_text = f"🧠 질문 의도 분석: [기간별 작업 내역 요약] · 과제: {proj_label_str} · 기간: {period_label}"
+            if intent_reason:
+                step1_text += f" ({intent_reason})"
+            step1_text += f" → {self.SUBAGENT_NAME}"
+
             SessionStore.init_live_status(
                 session=session,
                 subagent=self.SUBAGENT_NAME,
                 subagent_label=self.SUBAGENT_LABEL,
                 current_step=f"[{proj_label_str}] {period_label} Outline 작업계획서 및 Firestore 슬랙 운영 이력 통합 조회 중...",
                 initial_steps=[
-                    {"step": f"🧭 Supervisor · IntentRouter: 기간별 작업 내역 요약 감지 ({proj_label_str} · {period_label}) → {self.SUBAGENT_NAME}", "status": "done"},
+                    {"step": step1_text, "status": "done"},
                     {"step": f"📚 OutlineClient & 🔥 FirestoreClient: [{proj_label_str}] 작업계획서 및 슬랙 운영 스레드 병렬 조회", "status": "running"},
                     {"step": "📊 과제별 주요 작업·티켓·취약점 조치 내역 분류 및 요약 리포트 생성", "status": "pending"}
                 ]

@@ -35,6 +35,12 @@ class TechSupportQASubAgent:
             "어떻게", "작업", "작업하는지", "설명", "설명해줘", "설명해주세요", "알려줘", "알려주세요",
             "확인", "확인해줘", "확인해줘요", "확인해주세요", "있는지", "없는지", "이력", "사용이력",
             "내역", "사용내역", "여부", "사용여부", "사용중",
+            "검색", "검색해", "검색해줘", "검색해줘요", "검색해주세요", "찾아", "찾아줘", "찾아줘요", "찾아주세요",
+            "조회", "조회해", "조회해줘", "슬랙", "위키", "사내", "문서", "채널", "자료",
+            "현황", "상황", "상태", "결과", "최근", "지금", "현재", "기존", "이전", "과거",
+            "정리", "정리해줘", "정리해줘요", "요약", "요약해줘", "요약해줘요", "보여줘", "보여줘요", "보여주세요", "말해줘",
+            "내용들", "많이", "많은", "많은데", "많던데", "목록", "리스트",
+            "관련된", "어땠나요", "됐나요", "되었나요", "있던데", "말고", "아닌", "제외", "사례",
             "제품", "서비스", "솔루션", "대해서", "대해", "무엇", "무엇인가요", "뭔가요", "뭐야",
             "방법", "절차", "가이드", "문의", "질문", "관련", "내용", "필요", "경우",
             "사용", "설정", "구성", "진행", "처리", "요청", "방식", "차이", "비교", "특징",
@@ -57,6 +63,8 @@ class TechSupportQASubAgent:
         current_project: Optional[str] = None,
         is_followup: bool = False,
         raw_query_text: Optional[str] = None,
+        extra_core_kws: Optional[List[str]] = None,
+        semantic_kws: Optional[List[str]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
         검색된 사내 Outline 문서 및 Firestore 슬랙 스레드가 실제 사용자의 질문 키워드와 연관이 있는지 검증합니다.
@@ -66,14 +74,37 @@ class TechSupportQASubAgent:
         core_kws = cls._extract_core_topic_keywords(primary_q, current_project)
         if not core_kws:
             core_kws = cls._extract_core_topic_keywords(query_text, current_project)
+        if extra_core_kws:
+            for ek in extra_core_kws:
+                ek_l = str(ek).strip().lower()
+                if len(ek_l) >= 2 and ek_l not in core_kws:
+                    core_kws.append(ek_l)
         if not core_kws:
-            return outline_docs[:3], firestore_docs[:3]
+            return outline_docs[:4], firestore_docs[:4]
 
-        # 질문에 구체적인 영문 솔루션/라이브러리/CVE 식별자(예: brotli, nodejs, openjdk, grafana 등)가 포함된 경우,
-        # 단순 일반 명사('조치', '점검', '보안취약점', '취약점', '패치')만으로 무관한 문서가 통과하지 않도록 앵커 키워드 분리
-        broad_Modifier_words = {"조치", "점검", "패치", "보안", "취약점", "보안취약점", "대응", "업데이트", "버전", "적용"}
-        anchor_kws = [k for k in core_kws if k not in broad_Modifier_words]
-        required_kws = anchor_kws if anchor_kws else core_kws
+        # 질문에 구체적인 영문 솔루션/라이브러리/특정 CVE ID(예: brotli, nodejs, openjdk, grafana, nginx, cve-2026-114938)나
+        # 특정 인프라 기술 명사(방화벽, 인증서, 프록시, 커널 등)가 포함된 경우에만 앵커 키워드로 분리하여
+        # 일반 범주어('취약점', '보안', 'cve', '조치', '점검') 질의 시 연관 문서가 탈락하는 현상을 방지
+        broad_Modifier_words = {
+            "조치", "점검", "패치", "보안", "취약점", "보안취약점", "보안 취약점",
+            "보안 조치", "취약점 점검", "보안점검", "보안패치", "정보보호", "모의해킹",
+            "cve", "대응", "업데이트", "버전", "적용",
+        }
+        specific_kor_infra_nouns = {"방화벽", "인증서", "프록시", "커널", "데이터셋", "테이블", "버킷", "클러스터", "인스턴스", "네트워크", "백업", "스냅샷", "계정", "권한"}
+        anchor_kws = [
+            k for k in core_kws
+            if k not in broad_Modifier_words
+            and (re.search(r'[a-z0-9]', k) or k in specific_kor_infra_nouns)
+        ]
+        if anchor_kws:
+            required_kws = anchor_kws
+        else:
+            required_kws = list(core_kws)
+            # 의미 확장 개념(semantic_kws)은 회수율 확장에만 활용하고, 앵커 필터를 좁히지 않음
+            for sk in (semantic_kws or []):
+                for token in re.findall(r'[a-z0-9가-힣._-]+', str(sk).lower()):
+                    if len(token) >= 2 and token not in required_kws:
+                        required_kws.append(token)
 
         filtered_outline = []
         for d in outline_docs:
@@ -89,7 +120,7 @@ class TechSupportQASubAgent:
             elif is_followup and fd.get("score", 0) >= 0.72:
                 filtered_fs.append(fd)
 
-        return filtered_outline[:4], filtered_fs[:4]
+        return filtered_outline[:6], filtered_fs[:8]
 
     async def handle(
         self,
@@ -102,12 +133,21 @@ class TechSupportQASubAgent:
         project_id: str,
         intent_type: str = "HOWTO_TECH_QA",
         use_web_search: bool = False,
+        intent_info: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         effective_key = GeminiClient.resolve_api_key(api_key)
+        analyzed_projects = (intent_info or {}).get("target_projects") or []
+        analyzed_kws = (intent_info or {}).get("search_keywords") or []
+        semantic_queries = (intent_info or {}).get("semantic_queries") or []
+        analyzed_query = ((intent_info or {}).get("resolved_query") or "").strip()
+        user_goal = ((intent_info or {}).get("user_goal") or "").strip()
+        answer_direction = ((intent_info or {}).get("answer_direction") or "").strip()
+        question_type = ((intent_info or {}).get("question_type") or "TECH_INQUIRY").strip()
+        intent_reason = ((intent_info or {}).get("reason") or "").strip()
 
         # 0. 대화 맥락 가공(요약, 공지문 변환, 코드/스크립트 리뷰) 또는 일반 대화 요청인 경우 불필요한 외부 검색 없이 즉시 응답
         if intent_type == "CONVERSATIONAL_ASSIST":
-            step1_desc = f"🧭 Supervisor · IntentRouter: [대화 맥락 가공 / 열린 어시스턴트] 감지 → {self.SUBAGENT_NAME} 라우팅"
+            step1_desc = f"🧠 질문 의도 분석: [대화 맥락 가공 / 열린 어시스턴트]" + (f" ({intent_reason})" if intent_reason else "") + f" → {self.SUBAGENT_NAME}"
             SessionStore.init_live_status(
                 session=session,
                 subagent=self.SUBAGENT_NAME,
@@ -170,19 +210,35 @@ class TechSupportQASubAgent:
                     if any(k in title_lower for k in core_kws):
                         prioritized_docs.append(plan_doc)
 
-        # 2. 이전 대화 맥락(후속 질문)을 반영한 확장 검색 쿼리 생성
-        contextual_query = IntentRouter.build_contextual_query(session, msg_clean)
-        is_followup = contextual_query != msg_clean
+        # 2. 의도 분석 결과(resolved_query, target_projects, search_keywords) 및 이전 대화 맥락 반영 검색 쿼리 생성
+        rule_contextual_query = IntentRouter.build_contextual_query(session, msg_clean)
+        contextual_query = analyzed_query or rule_contextual_query
+        if analyzed_projects:
+            missing_proj_prefix = [p for p in analyzed_projects if p.lower() not in contextual_query.lower()]
+            if missing_proj_prefix:
+                contextual_query = f"{' '.join(missing_proj_prefix)} {contextual_query}".strip()
+
+        is_followup = bool((intent_info or {}).get("is_followup")) or (rule_contextual_query != msg_clean)
         prev_outline_docs = session.get("referenced_docs") or []
         prev_fs_docs = session.get("firestore_docs") or []
 
         curr_domains = [m.group(0).lower() for m in re.finditer(r'[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+', msg_clean)]
         curr_kw_list = curr_domains + [k.lower() for k in extract_search_keywords(msg_clean)]
+        for ak in analyzed_kws + semantic_queries:
+            akl = str(ak).strip().lower()
+            if len(akl) >= 2 and akl not in curr_kw_list:
+                curr_kw_list.append(akl)
 
         intent_badge = "제품/개념 설명" if intent_type == "PRODUCT_GENERAL_QA" else "기술/운영 질의응답"
+        proj_badge = f" · 대상 과제: {', '.join(analyzed_projects)}" if analyzed_projects else (f" · 대상 과제: {current_project}" if current_project else "")
+        merged_display_kws: List[str] = []
+        for k in analyzed_kws + semantic_queries:
+            if k not in merged_display_kws:
+                merged_display_kws.append(k)
+        kw_badge = f" · 확장 검색어: {', '.join(merged_display_kws[:6])}" if merged_display_kws else ""
+        goal_badge = f" · 목적: {user_goal}" if user_goal else (f" — {intent_reason}" if intent_reason else "")
         step1_desc = (
-            f"🧭 Supervisor · IntentRouter: [{intent_badge}] 의도 감지 → {self.SUBAGENT_NAME} 라우팅"
-            + (f" (문맥 확장: '{contextual_query[:40]}')" if is_followup else "")
+            f"🧠 질문 의도 분석: [{intent_badge}]{proj_badge}{kw_badge}{goal_badge} → {self.SUBAGENT_NAME}"
         )
         SessionStore.init_live_status(
             session=session,
@@ -200,12 +256,14 @@ class TechSupportQASubAgent:
         outline_task = self.outline.search_documents(
             contextual_query,
             project_scope=current_project,
-            strict_project_filter=False
+            strict_project_filter=False,
+            semantic_queries=semantic_queries,
         )
         firestore_task = self.firestore.search_context(
             contextual_query,
             project_scope=current_project,
-            limit=4
+            limit=8,
+            semantic_keywords=semantic_queries,
         )
         search_res, fs_res = await asyncio.gather(outline_task, firestore_task)
         searched_docs = search_res.get("documents", [])
@@ -238,6 +296,8 @@ class TechSupportQASubAgent:
                 current_project=current_project,
                 is_followup=is_followup,
                 raw_query_text=msg_clean,
+                extra_core_kws=analyzed_kws,
+                semantic_kws=semantic_queries,
             )
 
         if curr_kw_list:
@@ -304,32 +364,42 @@ class TechSupportQASubAgent:
         if effective_key:
             if has_internal_data:
                 system_prompt = (
-                    "당신은 사내 클라우드 인프라 및 빅데이터 플랫폼(GCP, AWS, DQA, SCOUTER, DHS, BDA) 기술 지원 전문 AI 에이전트입니다.\n"
-                    "사용자가 기술적 가능 여부(예: 프로젝트 간 교차 접근 가능 여부), 권한 구조, 설정 방법, 아키텍처, 또는 트러블슈팅에 대해 질문했습니다.\n"
+                    "당신은 사내 클라우드 인프라 및 빅데이터 플랫폼 기술 지원 전문 AI 에이전트입니다.\n"
+                    "*사내 과제명 정의(오인 금지)*: `DQA`, `DHS`, `SCOUTER`, `BDA`/`SA`는 모두 사내에서 운영 중인 데이터·모니터링 플랫폼 과제명입니다. (절대 `DQA=DAST`, `DHS=Dynamic Host Security` 같은 외부 보안 용어 약어로 임의 해석하지 마세요.)\n"
                     "[핵심 답변 원칙]\n"
-                    "1. 절대 작업계획서 양식(사전 작업 / 본 작업 절차 / 롤백 계획 요약표)으로 답변을 틀에 박히게 작성하지 마세요. 사용자가 물어본 질문 자체에 대해 결론부터 명확하고 친절하게 답변하세요.\n"
-                    "2. 검색된 [Firestore 사내 슬랙/운영 히스토리]와 [사내 Outline 위키 문서]에서 확인된 과거 유사 사례(티켓 번호, 채널 논의 내역, 실제 적용된 서비스 계정/IAM 역할/네트워크 구성)를 근거로 제시하세요.\n"
-                    "3. 프로젝트 간 교차 접근(예: PRD Grafana → DEV BigQuery 데이터셋 조회)이나 IAM 권한 질문인 경우:\n"
-                    "   - 결론(교차 접근 가능 여부)을 두괄식으로 먼저 제시하고,\n"
-                    "   - 각 권한(예: `roles/bigquery.jobUser`는 쿼리 Job 실행/과금 프로젝트 레벨, `roles/bigquery.dataViewer`는 조회 대상 데이터셋 레벨)을 어떤 주체(예: PRD Grafana 서비스 계정)에 부여해야 하는지 구분하여 설명하고,\n"
-                    "   - 사내 환경 특성상 추가로 확인해야 할 포인트(예: PRD-DEV 간 VPC-SC 서비스 제어 경계 분리 여부, Grafana Datasource의 Processing Location `asia-northeast3` 설정 등)를 짚어주세요.\n"
-                    "4. 답변 맨 마지막에는 '위 내용과 관련하여 실제 권한 신청이나 작업을 진행하실 예정이라면, 작업계획서(Excel) 작성이 필요하신지 말씀해 주세요 (`네, 작업계획서 작성해줘`).'라고 자연스럽게 물어보세요."
+                    "1. [질문 의도 및 답변 방향 분석]에 정리된 `질문 상황 유형(question_type)`, `사용자 핵심 목적`, `답변 구성 방향`을 최우선 기준으로 답변 구조를 설계하세요. 단순히 질문 단어를 나열하지 말고 전체 맥락과 의도하는 방향에 맞춰 답하세요.\n"
+                    "2. 상황 유형(`question_type`)별 최적 답변 구조:\n"
+                    "   - `OPERATIONAL_REQUEST`(권한 요청·긴급 점검·현황 파악 요청 등 실무 요청문 입력): 일반 교과서식 설명(`먼저 java -version을 치세요`)부터 하지 말고, **① 사내 슬랙·위키에서 이미 파악/처리된 최신 현황과 동일·유사 실무 처리 사례(실제 확인된 버전, 대상 서버/GKE, 담당자, 티켓 번호)**를 최우선으로 보고한 뒤, **② 요청 처리를 위해 지금 추가로 필요한 정보(예: 서비스 계정, 환경) 또는 실서버 재확인 점검 명령어·절차**를 제시하세요. (주의: AI가 직접 Jira/권한 처리를 완료한 것처럼 '접수 완료'라고 표현하지 말고, 작업계획서 작성 또는 Jira 신청 연계를 안내하세요.)\n"
+                    "   - `STATUS_DIGEST`(최근 이력/현황 종합 정리): 특정 한 과제나 한 건에만 치우치지 말고, 검색된 여러 과제(DQA, DHS, SCOUTER, BDA)와 채널의 최신 이력을 주제·시간순으로 빠짐없이 구조화해 요약하세요.\n"
+                    "   - `TECH_INQUIRY` / `PROCEDURE_GUIDE` / `CONCEPT_COMPARISON`: 결론(가능/사용 여부 또는 개념 핵심)을 두괄식으로 먼저 제시하고, 사내 근거 및 실무 체크포인트를 정리하세요.\n"
+                    "3. 절대 작업계획서 표 양식(사전 작업 / 본 작업 절차 / 롤백 계획 요약표)으로 답변을 틀에 박히게 작성하지 마세요.\n"
+                    "4. 검색된 [Firestore 사내 슬랙/운영 히스토리]와 [사내 Outline 위키 문서]에서 확인된 실제 사례(날짜, 채널명, Jira 티켓 번호 `BDP-...`, CVE 번호, 대상 VM/GKE/서비스, 조치 완료 여부 및 진행 상태)를 정확한 근거로 제시하세요.\n"
+                    "5. 답변 맨 마지막에는 '위 내용과 관련하여 실제 권한 신청, 패치 또는 후속 작업을 진행하실 예정이라면 작업계획서(Excel) 작성이 필요하신지 말씀해 주세요 (`네, 작업계획서 작성해줘`).'라고 자연스럽게 물어보세요."
                 )
             else:
                 system_prompt = (
-                    "당신은 클라우드 인프라(GCP, AWS) 및 데이터/AI 플랫폼 기술 지원 전문 AI 에이전트입니다.\n"
+                    "당신은 클라우드 인프라(GCP, AWS) 및 사내 데이터 플랫폼(DQA, DHS, SCOUTER, BDA) 기술 지원 전문 AI 에이전트입니다.\n"
                     "현재 사용자의 질문 주제와 직접 일치하는 사내 위키(Outline)나 슬랙 이력(Firestore) 문서는 검색되지 않았습니다.\n"
                     "따라서 무관한 사내 문서를 억지로 인용하지 말고, 답변 서두에 '📌 사내 위키(Outline) 및 슬랙 이력에 해당 주제의 전용 문서는 없으며, Google 검색 및 공식 클라우드 기술 가이드를 바탕으로 안내해 드립니다.'라고 밝힌 뒤,\n"
-                    "사용자가 물어본 질문에 대해 결론과 상세 구조/설정 방법을 체계적으로 설명하세요.\n"
+                    "[질문 의도 및 답변 방향 분석]의 목적과 방향에 맞추어 체계적으로 설명하세요.\n"
                     "절대 작업계획서 양식으로 답변하지 말고 질문 자체를 해결해 준 뒤, 마지막에만 작업계획서 작성이 필요한지 물어보세요."
                 )
 
+            intent_summary_block = (
+                f"- 파악된 의도: {intent_type} / 상황 유형: {question_type} ({intent_reason or '맥락 기반 질의응답'})\n"
+                f"- 대상 과제: {', '.join(analyzed_projects) if analyzed_projects else (current_project or '전사/다중 과제')}\n"
+                f"- 사용자 핵심 목적: {user_goal or msg_clean}\n"
+                f"- 답변 구성 방향: {answer_direction or '사내 실제 운영 이력(슬랙/위키) 근거 중심으로 명확하게 정리'}\n"
+                f"- 확장 검색 개념: {', '.join(merged_display_kws) if merged_display_kws else '(질문 원문 기준)'}"
+            )
+
             user_prompt = (
+                f"[질문 의도 및 답변 방향 분석]\n{intent_summary_block}\n\n"
                 f"[검색된 Firestore 사내 슬랙/운영 히스토리 컨텍스트]\n{firestore_context or '(일치하는 사내 슬랙 이력 없음)'}\n\n"
                 f"[검색된 사내 Outline 위키 문서]\n{doc_context or '(일치하는 사내 Outline 문서 없음)'}\n\n"
-                f"[이전 대화 내역]\n" + "\n".join([f"{h['role']}: {h['text'][:600]}" for h in session["history"][-6:]]) + "\n\n"
+                f"[이전 대화 내역]\n" + "\n".join([f"{h['role']}: {h['text'][:800]}" for h in session["history"][-6:]]) + "\n\n"
                 f"[현재 사용자 질문]\n\"{msg_clean}\"\n\n"
-                "위 질문에 대해 작업계획서 양식이 아닌 직접적인 기술/운영 답변을 작성하고, 사내 과거 이력(슬랙/위키)을 근거로 설명한 뒤 마지막에 작업계획서 작성이 필요한지 물어봐 주세요."
+                "위 [질문 의도 및 답변 방향 분석]의 목적·방향과 [검색된 사내 슬랙/위키 데이터]를 결합하여 작업계획서 양식이 아닌 실무적이고 맥락에 맞는 답변을 작성해 주세요."
             )
             try:
                 ai_reply, web_sources = await GeminiClient.generate_content_with_sources(

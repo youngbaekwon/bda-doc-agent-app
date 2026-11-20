@@ -260,20 +260,38 @@ class DocumentGenAgent:
     ) -> Dict[str, Any]:
         """의도 및 입력 내용 충분성을 판별하여 적절한 서브 에이전트로 라우팅합니다."""
         effective_cfg = self.resolve_effective_ai_config(ai_config)
-        detected_project = detect_project_scope(msg_clean)
-
-        # Route 1: 작업계획서 목록/이력 조회 및 기간별 작업 내역 요약 -> WorkPlanHistorySubAgent
-        if IntentRouter.is_list_query(msg_clean):
-            return await self.history_subagent.handle(session, msg_clean, detected_project, ai_config=effective_cfg)
-
         api_key = (effective_cfg.get("apiKey") or "").strip()
         model = effective_cfg.get("model") or "gemini-4-hydrogen"
         key_kind = effective_cfg.get("activeKeyKind") or "agentplatform"
         project_id = effective_cfg.get("projectId") or DEFAULT_GCP_PROJECT
         use_web_search = bool(effective_cfg.get("useWebSearch", False))
-
-        is_plan_req = IntentRouter.is_work_plan_request(msg_clean, session)
         has_email_in_msg = IntentRouter.has_email(msg_clean)
+
+        SessionStore.init_live_status(
+            session=session,
+            subagent="Supervisor",
+            subagent_label="🧠 질문 의도 분석 및 서브 에이전트 라우팅 (Supervisor)",
+            current_step="질문 의도, 대상 과제, 핵심 검색 키워드를 분석하는 중...",
+            initial_steps=[
+                {"step": "🧠 Supervisor · IntentRouter: 질문 의도·대상 과제·핵심 검색어 분석 중...", "status": "running"}
+            ],
+        )
+
+        # 통합 하이브리드 의도 분석 (Fast-Path 규칙 + Gemini LLM 의미 분석 + 규칙 폴백)
+        SessionStore.update_slots(session, msg_clean)
+        intent_info = await IntentRouter.analyze_intent_hybrid(
+            msg=msg_clean,
+            session=session,
+            api_key=api_key,
+            model=model,
+            key_kind=key_kind,
+            project_id=project_id,
+        )
+        intent = intent_info.get("intent", "HOWTO_TECH_QA")
+        completeness = intent_info.get("completeness") or {}
+        target_projects = intent_info.get("target_projects") or []
+        detected_project = target_projects[0] if target_projects else detect_project_scope(msg_clean)
+        is_plan_req = intent.startswith("WORKPLAN_")
 
         # 완료(COMPLETED) 후 새 요청이거나 다른 과제의 작업계획서 요청 시 작업 슬롯 상태만 리셋
         if session["state"] == "COMPLETED":
@@ -291,12 +309,17 @@ class DocumentGenAgent:
             session["project_scope"] = detected_project
 
         session["history"].append({"role": "user", "text": msg_clean})
-        SessionStore.update_slots(session, msg_clean)
+        session["last_intent_analysis"] = intent_info
 
-        # 통합 의도 및 입력 충분성 분류
-        intent_info = IntentRouter.classify_intent(msg_clean, session)
-        intent = intent_info.get("intent", "HOWTO_TECH_QA")
-        completeness = intent_info.get("completeness") or {}
+        # Route 1: 작업계획서 목록/이력 조회 및 기간별 작업 내역 요약 -> WorkPlanHistorySubAgent
+        if intent == "HISTORY_LIST":
+            return await self.history_subagent.handle(
+                session,
+                msg_clean,
+                detected_project,
+                ai_config=effective_cfg,
+                intent_info=intent_info,
+            )
 
         # Route 2-A: 신규 투입 인력 온보딩 / 과제 전반(DQA · DHS · SCOUTER · 공통) 브리핑 -> OnboardingSubAgent
         if intent == "ONBOARDING_GUIDE":
@@ -322,6 +345,7 @@ class DocumentGenAgent:
                 project_id=project_id,
                 intent_type=intent,
                 use_web_search=use_web_search,
+                intent_info=intent_info,
             )
 
         # Route 3-A: 작업계획서 작성 요청 — 내용 없음(WORKPLAN_UNDERSPECIFIED) -> 필수 정보 입력 요청

@@ -146,7 +146,7 @@ def detect_all_project_scopes(text: str) -> List[str]:
         ("DQA", r'(?<![A-Z0-9])DQA(?![A-Z0-9])|디큐에이|BIGDATA-DQA|SEC-DQA'),
         ("SCOUTER", r'(?<![A-Z0-9])SCOUTER(?![A-Z0-9])|스카우터'),
         ("DHS", r'(?<![A-Z0-9])DHS(?![A-Z0-9])|디에이치에스'),
-        ("BDA", r'(?<![A-Z0-9])BDA(?![A-Z0-9])|비디에이|BIGDATA-SA|(?<![A-Z0-9])SA-[DPS]-'),
+        ("BDA", r'(?<![A-Z0-9])BDA(?![A-Z0-9])|비디에이|BIGDATA-SA|(?<![A-Z0-9])SA-[DPS]-|\[SA\]|SAMSUNG\s*ANALYTICS'),
     ]
     found_with_pos = []
     for proj_name, pat in patterns:
@@ -210,6 +210,12 @@ SEARCH_STOP_WORDS = {
     "대상", "프로젝트", "프로젝트간", "프로젝트는", "프로젝트인데요", "작업일시", "일시", "일정", "내일", "오늘", "모레", "시간",
     "오전", "오후", "추가로", "추가", "수준", "가능한지", "가능할지", "가능한가요", "가능할까요", "가능여부", "가능",
     "궁금합니다", "궁금해요", "궁금하네요", "궁금", "부탁드립니다", "부탁", "감사합니다", "안녕하세요",
+    "검색해줘", "검색해줘요", "검색해주세요", "검색해", "검색", "찾아줘", "찾아줘요", "찾아주세요", "찾아",
+    "조회해줘", "조회해줘요", "조회해주세요", "조회해", "조회", "슬랙", "위키", "사내", "채널", "자료",
+    "현황", "상황", "상태", "결과", "최근", "지금", "현재", "기존", "이전", "과거", "전반", "전체",
+    "정리해줘", "정리해줘요", "정리", "요약해줘", "요약해줘요", "요약", "보여줘", "보여줘요", "보여주세요", "말해줘",
+    "내용들", "것", "많이", "많은", "많은데", "많던데", "목록", "리스트",
+    "관련된", "어땠나요", "됐나요", "되었나요", "있던데", "말고", "아닌", "아니고", "제외", "사례",
     "DQA", "SCOUTER", "DHS", "BDA", "스카우터", "디큐에이", "디에이치에스", "비디에이",
 }
 
@@ -227,7 +233,7 @@ def extract_search_keywords(text: str) -> List[str]:
 
         # 한글 조사/어미 제거
         cleaned = tok
-        for suffix in ("인데요", "인데", "에서는", "에서는", "으로는", "에는", "에도", "에서", "으로", "에게", "하는", "할", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만"):
+        for suffix in ("인데요", "인데", "에서는", "에서도", "으로는", "에는", "에도", "에서", "으로", "에게", "이랑", "하고", "하는", "할", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만", "랑"):
             if len(cleaned) > len(suffix) + 1 and cleaned.endswith(suffix):
                 cleaned = cleaned[:-len(suffix)]
                 break
@@ -1434,6 +1440,7 @@ class OutlineClient:
         query: str,
         project_scope: Optional[str] = None,
         strict_project_filter: bool = True,
+        semantic_queries: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Outline API로 문서를 검색합니다.
@@ -1441,7 +1448,15 @@ class OutlineClient:
         분리·조합하여 검색함으로써, 리소스 인벤토리 문서만 검색되고 실제 작업계획서(예: 프록시 egress 설정 등)가
         누락되는 문제를 방지합니다.
         """
-        target_project = detect_project_scope(project_scope or "") or detect_project_scope(query)
+        mentioned_projects = detect_all_project_scopes(query)
+        primary_proj = detect_project_scope(project_scope or "")
+        target_projects: List[str] = []
+        if primary_proj:
+            target_projects.append(primary_proj)
+        for p in mentioned_projects:
+            if p not in target_projects:
+                target_projects.append(p)
+        target_project = target_projects[0] if target_projects else None
         keywords = extract_search_keywords(query)
         q_lower = query.lower()
 
@@ -1548,14 +1563,18 @@ class OutlineClient:
                 synonym_queries.extend(["IAM Group list", "DHS, SCOUTER 그룹 및 유저 리스트", "DQA DE Slack Channel"])
                 expanded_scoring_kws.extend(["group", "그룹", "slack", "channel"])
 
+        sem_combined = f"{q_lower} {' '.join(str(x).lower() for x in (semantic_queries or []))}"
         is_vuln_query = any(
-            v in q_lower
-            for v in ["취약점", "보안취약점", "cve", "보안패치", "보안 패치", "커널", "패키지 업데이트", "brotli", "openjdk", "nodejs", "node.js", "node2shell", "waf"]
+            v in sem_combined
+            for v in ["취약점", "보안취약점", "cve", "보안패치", "보안 패치", "보안점검", "보안 점검", "정보보호", "모의해킹", "보안", "커널", "패키지 업데이트", "brotli", "openjdk", "nodejs", "node.js", "node2shell", "waf"]
         )
         if is_vuln_query:
-            for syn in ["취약점", "CVE", "조치"]:
+            for syn in ["취약점", "보안", "CVE", "패치", "보안점검", "조치"]:
                 if syn.lower() not in [x.lower() for x in expanded_scoring_kws]:
                     expanded_scoring_kws.append(syn)
+            synonym_queries.extend(["CVE", "보안 점검", "보안 패치"])
+            for tp in target_projects[:2]:
+                synonym_queries.append(f"{tp} 보안")
             if "brotli" in q_lower or "node2shell" in q_lower or "cve-2026-111497" in q_lower:
                 for syn in ["brotli", "CVE-2026-111497", "Node2Shell", "WAF"]:
                     if syn.lower() not in [x.lower() for x in expanded_scoring_kws]:
@@ -1565,6 +1584,19 @@ class OutlineClient:
                 synonym_queries.extend(["Nodejs 보안 취약점", "라이브러리 취약점 조치"])
             elif "openjdk" in q_lower or "jdk" in q_lower:
                 synonym_queries.extend(["Openjdk 보안 취약점", "OpenJDK 취약점"])
+
+        if any(jk in sem_combined for jk in ["java", "자바", "jdk", "jre", "openjdk"]):
+            for syn in ["Java", "OpenJDK", "JDK", "CVE-2026-114938"]:
+                if syn.lower() not in [x.lower() for x in expanded_scoring_kws]:
+                    expanded_scoring_kws.append(syn)
+            synonym_queries.extend(["Java 원격코드", "Java 보안 취약점", "OpenJDK 취약점"])
+
+        for sq_extra in (semantic_queries or [])[:4]:
+            sq_s = str(sq_extra).strip()
+            if len(sq_s) >= 2:
+                synonym_queries.append(sq_s)
+                if sq_s.lower() not in [x.lower() for x in expanded_scoring_kws]:
+                    expanded_scoring_kws.append(sq_s)
 
         candidate_queries: List[str] = []
 
@@ -1588,12 +1620,14 @@ class OutlineClient:
             if len(hk) >= 2 and not re.match(r'^\d+[초분시간일]?$', hk):
                 # 영문 기술/라이브러리명이나 취약점 키워드는 과제 접두사(예: 'DQA brotli')보다 단독 키워드('brotli')를 먼저 검색하여 전사 공통 문서 누락 방지
                 if is_vuln_query or not strict_project_filter or re.match(r'^[a-zA-Z0-9._-]+$', hk):
+                    if target_projects and hk.lower() not in ("grafana", "datasource", "brotli", "nodejs", "openjdk"):
+                        for tp in target_projects[:2]:
+                            add_cand(f"{tp} {hk}")
                     add_cand(hk)
-                    if target_project and hk.lower() not in ("grafana", "datasource", "brotli", "nodejs", "openjdk"):
-                        add_cand(f"{target_project} {hk}")
                 else:
-                    if target_project and hk.lower() not in ("grafana", "datasource"):
-                        add_cand(f"{target_project} {hk}")
+                    if target_projects and hk.lower() not in ("grafana", "datasource"):
+                        for tp in target_projects[:2]:
+                            add_cand(f"{tp} {hk}")
                     add_cand(hk)
 
         # 3순위: 한/영 기술 동의어 쿼리 (예: "Brotli 취약점", "DQA BigQuery 권한", "Grafana", "DQA 프록시")
@@ -1631,16 +1665,24 @@ class OutlineClient:
             seen_ids = set()
 
             async with httpx.AsyncClient(verify=OUTLINE_VERIFY_SSL, timeout=6.0) as client:
-                for cand_q in candidate_queries[:12]:
-                    resp = await client.post(
-                        search_url,
-                        headers=self.headers,
-                        json={"query": cand_q, "limit": 8}
-                    )
-                    if resp.status_code != 200:
-                        continue
+                sem_limit = asyncio.Semaphore(6)
 
-                    data = resp.json().get("data", [])
+                async def _fetch_cand(cand_q: str) -> List[Dict[str, Any]]:
+                    async with sem_limit:
+                        try:
+                            resp = await client.post(
+                                search_url,
+                                headers=self.headers,
+                                json={"query": cand_q, "limit": 8},
+                            )
+                            if resp.status_code == 200:
+                                return resp.json().get("data", [])
+                        except Exception:
+                            pass
+                        return []
+
+                cand_batches = await asyncio.gather(*[_fetch_cand(cq) for cq in candidate_queries[:18]])
+                for data in cand_batches:
                     for item in data:
                         doc = item.get("document", item)
                         doc_id = doc.get("id")
@@ -1649,20 +1691,21 @@ class OutlineClient:
 
                         title = (doc.get("title") or "").replace("\xa0", " ").strip()
                         content = doc.get("text") or ""
-                        doc_proj = detect_project_scope(title) or detect_project_scope(content[:400]) or target_project or "DQA"
+                        doc_scopes = detect_all_project_scopes(title) or detect_all_project_scopes(content[:800])
+                        doc_proj = doc_scopes[0] if doc_scopes else (target_project or "공통")
                         doc_defaults = PROJECT_DEFAULTS.get(
                             target_project or (doc_proj if doc_proj in PROJECT_DEFAULTS else "DQA"),
                             defaults
                         )
 
-                        if target_project and strict_project_filter:
-                            if target_project.lower() not in title.lower() and target_project.lower() not in content.lower():
+                        if target_projects and strict_project_filter:
+                            if not any(tp.lower() in title.lower() or tp.lower() in content.lower() for tp in target_projects):
                                 continue
-                            effective_proj = target_project
+                            effective_proj = next((s for s in doc_scopes if s in target_projects), target_projects[0])
                         else:
                             # strict_project_filter=False 여도 문서 자체의 실제 과제 태그(doc_proj)를 유지하여
-                            # 타 과제(예: DQA) 문서가 질문 과제(예: SCOUTER)로 둔갑하지 않도록 보장
-                            effective_proj = doc_proj
+                            # 타 과제(예: DQA, SA/BDA) 문서가 질문 과제로 둔갑하지 않도록 보장
+                            effective_proj = next((s for s in doc_scopes if s in target_projects), doc_proj)
 
                         # 문서 연관도 정밀 스코어링 (고신호 기술 식별자 vs 일반 운영 어휘 차등 가중치)
                         title_lower = title.lower()
@@ -1670,13 +1713,13 @@ class OutlineClient:
                         rel_score = 0.0
                         matched_high_signal = 0
 
-                        if target_project:
-                            tp_low = target_project.lower()
-                            if doc_proj == target_project or tp_low in title_lower:
+                        if target_projects:
+                            tp_lows = [tp.lower() for tp in target_projects]
+                            if any(s in target_projects for s in doc_scopes) or any(tp_l in title_lower for tp_l in tp_lows):
                                 rel_score += 12.0
-                            elif tp_low in content_lower:
+                            elif any(tp_l in content_lower for tp_l in tp_lows):
                                 rel_score += 5.0
-                            elif doc_proj in ("DQA", "DHS", "SCOUTER", "BDA") and doc_proj != target_project:
+                            elif doc_proj in ("DQA", "DHS", "SCOUTER", "BDA") and doc_proj not in target_projects:
                                 rel_score -= 10.0
 
                         for kw in expanded_scoring_kws:
@@ -1750,12 +1793,14 @@ class OutlineClient:
                         if not any(c in q_lower for c in ["정리", "삭제", "해지", "미사용"]) and "리소스 정리" in title_lower:
                             rel_score -= 5.0
 
-                        # 최신 작업계획서 가점 (예: 2026-10 문서 > 2026-09 문서 > 2024 문서)
+                        # 최신 작업계획서 가점 (2026-11 > 2026-10 > 2026 > 2024 문서)
                         created_str = (doc.get("createdAt") or "")[:10]
-                        if created_str.startswith("2026-10"):
-                            rel_score += 1.2
+                        if created_str.startswith("2026-11"):
+                            rel_score += 3.0
+                        elif created_str.startswith("2026-10"):
+                            rel_score += 1.8
                         elif created_str.startswith("2026-"):
-                            rel_score += 0.6
+                            rel_score += 0.8
 
                         # 취약점 질문일 때는 실제 취약점 점검/조치 방법/WAF 완화 가이드 문서를 최우선 우대하고,
                         # 취약점 질문이 아닐 때는 단순 CVE 현황 조사 문서를 후순위로 페널티 부여
@@ -1790,13 +1835,28 @@ class OutlineClient:
 
             if results:
                 results.sort(key=lambda x: x.get("_rel_score", 0.0), reverse=True)
+                # 특정 과제 미지정 전사 질의(target_projects == [])일 때 단일 과제(예: BDA/[SA]) 독점 방지를 위해 과제별 다양성 균형 적용
+                if not target_projects and len(results) > 7:
+                    diverse: List[Dict[str, Any]] = []
+                    proj_counts: Dict[str, int] = {}
+                    overflow: List[Dict[str, Any]] = []
+                    for r in results:
+                        ep = r.get("project") or "공통"
+                        if proj_counts.get(ep, 0) < 2:
+                            diverse.append(r)
+                            proj_counts[ep] = proj_counts.get(ep, 0) + 1
+                        else:
+                            overflow.append(r)
+                    results = (diverse + overflow)[:7]
+                else:
+                    results = results[:7]
                 for r in results:
                     r.pop("_rel_score", None)
                 return {
                     "success": True,
                     "project_scope": target_project,
                     "source": f"Outline Live API ({target_project or '전체'})",
-                    "documents": results[:5]
+                    "documents": results
                 }
         except Exception as e:
             logger.debug("Outline Live API 호출 실패 (내장 런북 지식베이스로 폴백): %s", e)
