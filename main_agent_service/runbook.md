@@ -1,200 +1,582 @@
-# 📘 BDA 통합 운영 에이전트 & 신규 인력 온보딩 포털 — 종합 운영 및 타 프로젝트 이관 런북 (Runbook)
+# 📘 BDA 통합 운영 에이전트 & 신규 인력 온보딩 포털 — 종합 운영 및 타 GCP 프로젝트 이관 런북 (Runbook)
 
-본 문서는 **메인 BDA 통합 운영 에이전트(`main_agent_service`)**와 **신규 인력 온보딩 포털 서비스(`onboarding_service`)**의 전체 아키텍처, **Slack API 데이터 수집 → Vertex AI 임베딩 → Firestore 벡터 DB 구축**, **Outline 위키 연동**, **Cloud Run 배포 및 빌드 히스토리(최근 2개 유지) 관리**, 그리고 **타 GCP 프로젝트로의 전체 이관(Migration) 절차**를 상세히 기술한 표준 엔지니어링 런북입니다.
+> **최종 갱신일:** 2026-12-01  
+> 본 문서는 **메인 BDA 통합 운영 에이전트(`main_agent_service`)**와 **신규 인력 온보딩 포털(`onboarding_service`)**을 **이 런북만 보고 신규 GCP 프로젝트로 이관(Migration) · 권한 설정 · Firestore 벡터 DB 구축 · Cloud Run 배포 · 라이브 검증**까지 한 번에 완료할 수 있도록 작성된 최신 표준 운영 런북입니다.
 
 ---
 
-## 🏗️ 1. 시스템 아키텍처 및 폴더 분리 구조
+## 🏗️ 1. 시스템 아키텍처 및 최신 코드 구조
 
 ### 1.1 2-Service 상호 동작 아키텍처
-본 시스템은 역할과 접근 대상에 따라 **완전히 분리된 2개의 독립 서비스 폴더**로 구성되며, HTTP REST API를 통해 실시간 상호 동작합니다.
+본 시스템은 역할과 접근 대상에 따라 **완전히 분리된 2개의 독립 Cloud Run 서비스**로 구성되며, HTTP REST API로 실시간 연동됩니다.
 
 ```mermaid
 flowchart LR
     subgraph Users["사용자 그룹"]
         U1["신규 투입 인력 (다중 사용자)<br/>URL만으로 즉시 접속"]
-        U2["운영 엔지니어 / 관리자<br/>작업계획서 생성 · AI 키 설정"]
+        U2["운영 엔지니어 / 관리자<br/>작업계획서 생성 · AI 모델 설정"]
     end
 
     subgraph Onboarding["1. 온보딩 포털 서비스 (onboarding_service)"]
         OB_UI["React 온보딩 가이드북 UI<br/>(DQA · DHS · SCOUTER · 공통)"]
-        OB_BFF["FastAPI BFF 서버<br/>(Port 8001 / Cloud Run)"]
+        OB_BFF["FastAPI BFF 서버<br/>(Port 8001 / bda-onboarding-portal)"]
         OB_UI --> OB_BFF
     end
 
     subgraph MainAgent["2. 메인 BDA Agent 서비스 (main_agent_service)"]
         MA_UI["메인 Agent 웹 UI<br/>(작업계획서 · Q&A · AI 설정)"]
-        MA_API["Supervisor Orchestrator<br/>(Port 8000 / Cloud Run)"]
-        SUB["전담 SubAgents<br/>(Onboarding / QA / WorkPlan / History)"]
+        MA_API["Supervisor Orchestrator<br/>(Port 8000 / bda-doc-agent)"]
+        ROUTER["Hybrid Intent Analyzer<br/>(Fast-Path + gemini-3.5-flash-lite)"]
+        SUB["4대 전문 SubAgents<br/>(QA / WorkPlan / History / Onboarding)"]
         EXCEL["openpyxl 표준 작업계획서 생성기<br/>(standard_work_plan_template.xlsx)"]
         MA_UI --> MA_API
-        MA_API --> SUB
+        MA_API --> ROUTER
+        ROUTER --> SUB
         SUB --> EXCEL
     end
 
-    subgraph External["사내 지식베이스 & AI 인프라"]
+    subgraph External["사내 지식베이스 & GCP AI 인프라"]
         OUTLINE["사내 Outline 위키 API<br/>(docs.opsman.kr)"]
-        FS["Google Cloud Firestore<br/>(slack_embeddings 컬렉션 · 768차원 벡터)"]
-        GEMINI["Vertex AI / Gemini API<br/>(LLM 추론 & text-embedding-004)"]
+        FS["Google Cloud Firestore (Native)<br/>(slack_embeddings · 768차원 벡터)"]
+        GEMINI["Vertex AI (locations/global)<br/>Gemini 4 (Hydrogen/Argon/Carbon)<br/>+ 3.5 Flash Lite + text-embedding-004"]
     end
 
     U1 --> OB_UI
     U2 --> MA_UI
-    OB_BFF -- "HTTP REST 프록시 연동<br/>(/api/onboarding/*, /api/chat)" --> MA_API
+    OB_BFF -- "HTTP REST 프록시<br/>(/api/onboarding/*, /api/chat)" --> MA_API
+    ROUTER --> GEMINI
     SUB --> OUTLINE
     SUB --> FS
     SUB --> GEMINI
 ```
 
-### 1.2 전체 디렉터리 구조
+### 1.2 전체 디렉터리 구조 (최신 기준)
 두 서비스는 코드 의존성 없이 각각 독립된 `Dockerfile`, `requirements.txt`, `deploy_cloudrun.bat`을 보유합니다.
 
 ```text
 bda_doc_agent_app/
-├── deploy_cloudrun.bat                 # 루트 통합 배포 스크립트 (두 서비스 순차 배포 + 최근 2개 빌드만 유지)
-├── runbook.md                          # 종합 운영 및 타 프로젝트 이관 런북 (본 문서)
-├── README.md                           # 프로젝트 요약 안내서
+├── deploy_cloudrun.bat                        # 루트 통합 배포 스크립트 (두 서비스 순차 배포 + 최근 2개 빌드 유지)
+├── runbook.md                                 # 종합 운영 및 타 프로젝트 이관 런북 (본 문서)
+├── README.md                                  # 프로젝트 요약 안내서
 │
-├── main_agent_service/                 # [서비스 1] 메인 BDA 통합 운영 에이전트 (Port 8000 / bda-doc-agent)
+├── main_agent_service/                        # [서비스 1] 메인 BDA 통합 운영 에이전트 (Port 8000 / bda-doc-agent)
 │   ├── backend/
-│   │   ├── main.py                     # FastAPI 엔드포인트 (/api/chat, /api/onboarding/*, /api/ai-config 등)
-│   │   ├── agent.py                    # DocumentGenAgent (Supervisor & 중앙 AI 설정 관리)
-│   │   ├── subagents.py                # IntentRouter 및 4대 전문 SubAgent (Onboarding / QA / WorkPlan / History)
-│   │   ├── outline_client.py           # 사내 Outline 위키 API 연동, 문서 트리 탐색, 첨부 다이어그램 프록시
-│   │   ├── firestore_client.py         # Firestore 768차원 벡터 검색(find_nearest) + 채널 하이브리드 검색 엔진
-│   │   ├── gemini_client.py            # Google AI Studio & Vertex AI(AQ.* 키 자동 감지) 통합 호출기
-│   │   ├── excel_generator.py          # 사내 표준 작업계획서(.xlsx) 원본 서식 매핑 빌더
-│   │   └── session_store.py            # 멀티턴 대화 세션 관리
-│   ├── frontend/index.html             # 메인 Agent 웹 UI (React 18 + Tailwind CSS)
-│   ├── templates/                      # 사내 표준 작업계획서 엑셀 원본 템플릿 (standard_work_plan_template.xlsx)
-│   ├── data/                           # 중앙 AI 설정(server_ai_config.json) 및 세션 저장 폴더
-│   ├── Dockerfile                      # 메인 Agent 전용 컨테이너 빌드 명세
-│   ├── .dockerignore / .gcloudignore   # 빌드/업로드 제외 규칙 (generated_docs/*.xlsx 등 제외)
-│   ├── requirements.txt                # 메인 Agent 파이썬 패키지 의존성
-│   ├── .env / .env.example             # Outline / Firestore / Vertex AI 환경변수
-│   ├── run.py / run.bat                # 로컬 단독 실행 스크립트 (Port 8000)
-│   └── deploy_cloudrun.bat             # 메인 Agent 단독 Cloud Run 배포 + 히스토리 정리(최근 2개 유지)
+│   │   ├── main.py                            # FastAPI 엔드포인트 (/api/health, /api/chat, /api/onboarding/*, /api/ai-config 등)
+│   │   ├── agent.py                           # DocumentGenAgent (Supervisor & 중앙 AI 모델/키 설정 관리)
+│   │   ├── subagents/                         # 모듈화된 의도 분석기 및 4대 전문 서브에이전트 패키지
+│   │   │   ├── intent_router.py               # 하이브리드 의도 분석기 (Fast-Path + gemini-3.5-flash-lite 맥락·방향·의미 확장)
+│   │   │   ├── qa_subagent.py                 # 기술/운영 Q&A 서브에이전트 (Outline + Firestore + Google Search Grounding)
+│   │   │   ├── workplan_subagent.py           # 사내 표준 작업계획서(.xlsx) 생성 서브에이전트
+│   │   │   ├── history_subagent.py            # 작업계획서 목록 및 기간별 작업 내역 통합 요약 서브에이전트
+│   │   │   └── onboarding_subagent.py         # 신규 투입 인력 온보딩/인수인계 브리핑 서브에이전트
+│   │   ├── outline_client.py                  # 사내 Outline 위키 API 연동 (병렬 검색, 다중 과제 스코어링, 첨부 이미지 프록시)
+│   │   ├── firestore_client.py                # Firestore 768차원 벡터 + 채널 하이브리드 검색 (의미 확장 + 다양성 균형)
+│   │   ├── gemini_client.py                   # Gemini 4 (Vertex AI global) / 3.x / AI Studio 통합 호출기 (ADC OAuth & 키 지원)
+│   │   ├── excel_generator.py                 # 사내 표준 작업계획서(.xlsx) 원본 서식 매핑 빌더
+│   │   ├── ticket_repository.py               # 과거 작업계획서/티켓 참조 저장소
+│   │   └── session_store.py                   # 멀티턴 대화 세션 및 실시간 작업 단계 로그 관리
+│   ├── frontend/index.html                    # 메인 Agent 웹 UI (React 18 + Tailwind CSS, Gemini 4 모델 선택 지원)
+│   ├── templates/                             # 사내 표준 작업계획서 엑셀 원본 템플릿 (standard_work_plan_template.xlsx)
+│   ├── data/                                  # 중앙 AI 설정(server_ai_config.json) 및 세션 저장 폴더
+│   ├── Dockerfile / .dockerignore / .gcloudignore
+│   ├── requirements.txt
+│   ├── .env / .env.example
+│   ├── run.py / run.bat
+│   └── deploy_cloudrun.bat                    # 메인 Agent 단독 Cloud Run 배포 + 최근 2개 리비전/이미지 유지
 │
-└── onboarding_service/                 # [서비스 2] 신규 인력 온보딩 포털 (Port 8001 / bda-onboarding-portal)
-    ├── main.py                         # 경량 FastAPI BFF 서버 (MAIN_AGENT_URL로 API 프록시)
-    ├── frontend/index.html             # 온보딩 가이드북 + 중앙 팝업 문서/다이어그램 뷰어 + AI 멘토 채팅 UI
-    ├── Dockerfile                      # 온보딩 포털 전용 독립 컨테이너 빌드 명세
-    ├── .dockerignore / .gcloudignore   # 빌드/업로드 제외 규칙
-    ├── requirements.txt                # 경량 패키지 목록 (fastapi, uvicorn, httpx, pydantic, python-dotenv)
-    ├── .env / .env.example             # MAIN_AGENT_URL 설정
-    ├── run.py / run.bat                # 로컬 단독 실행 스크립트 (Port 8001)
-    └── deploy_cloudrun.bat             # 온보딩 포털 단독 Cloud Run 배포 + 히스토리 정리(최근 2개 유지)
+└── onboarding_service/                        # [서비스 2] 신규 인력 온보딩 포털 (Port 8001 / bda-onboarding-portal)
+    ├── main.py                                # 경량 FastAPI BFF 서버 (MAIN_AGENT_URL로 API 프록시)
+    ├── frontend/index.html                    # 온보딩 가이드북 + 문서/다이어그램 뷰어 + AI 멘토 채팅 UI
+    ├── Dockerfile / .dockerignore / .gcloudignore
+    ├── requirements.txt
+    ├── .env / .env.example
+    ├── run.py / run.bat
+    └── deploy_cloudrun.bat                    # 온보딩 포털 단독 Cloud Run 배포 + 최근 2개 리비전/이미지 유지
 ```
 
 ---
 
-## 🔗 2. 사내 Outline 위키(Wiki) 연동 상세 가이드
+## 🚀 2. 타 GCP 프로젝트 이관(Migration) & 배포 완전 가이드 (Step 1 ~ Step 6)
 
-### 2.1 Outline API Key 발급 및 환경변수 설정
-1. 사내 Outline 위키(`https://docs.opsman.kr`)에 로그인합니다.
-2. 좌측 하단 프로필 클릭 → **Settings(설정)** → **API** 메뉴로 이동합니다.
-3. **[New API Key]** 버튼을 클릭하여 키(`ol_api_...` 형식)를 발급받습니다.
-4. `main_agent_service/.env` 파일(및 Cloud Run 환경변수)에 아래 값을 설정합니다.
-   ```ini
-   OUTLINE_API_KEY=ol_api_발급받은키입력
-   OUTLINE_API_URL=https://docs.opsman.kr/api
-   OUTLINE_VERIFY_SSL=true
-   OUTLINE_READ_ONLY=true
-   ```
+기존 프로젝트(예: `OLD_PROJECT_ID=turing-outrider-509407-d7`)에서 신규 프로젝트(`NEW_PROJECT_ID`)로 이관할 때 아래 6단계를 순서대로 실행합니다.  
+모든 명령은 **Windows PowerShell**과 **Linux/macOS(Cloud Shell) Bash** 두 가지 버전을 함께 제공합니다.
 
-### 2.2 Outline 컬렉션 및 과제별 폴더 ID 구조 (`outline_client.py`)
-`main_agent_service/backend/outline_client.py`는 작업계획서 폴더뿐만 아니라 과제 전반의 위키 트리를 탐색합니다. 타 위키 인스턴스로 이관 시 아래 상수를 변경합니다.
-
-| 상수명 | 현재 설정값 (UUID) | 설명 |
-| :--- | :--- | :--- |
-| `BDA_COLLECTION_ID` | `b490a32c-f62e-4f08-9e14-9b7a2f1584f9` | `[삼성전자] BigData Analytics` 전체 컬렉션 ID (`collections.documents` 트리 조회용) |
-| `PROJECT_ROOT_FOLDER_IDS["COMMON"]` | `3366ec94-...` (0. 프로젝트 관리)<br/>`508f3023-...` (Onboarding)<br/>`0d45e9cf-...` (2. DevOps) | Day-1 공통 환경 세팅, 티켓/배포 원칙, 리소스 네이밍 규칙 루트 폴더 |
-| `PROJECT_ROOT_FOLDER_IDS["DQA"]` | `f2b40bb5-...` (1.5 DQA)<br/>`1d359593-...` (91-02. DQA 인수인계) | DQA 아키텍처(TA/DE), CL/Regular 파이프라인, 게이트웨이, 모니터링, 인수인계서 |
-| `PROJECT_ROOT_FOLDER_IDS["DHS"]` | `6cc1058d-...` (1.7 DHS)<br/>`416fa36a-...` (1.6 Scouter 내 DHS 문서) | DHS 아키텍처, SLO/SLI, Grafana(DIR-alert) 모니터링, 서버/SQL 목록, 인수인계서 |
-| `PROJECT_ROOT_FOLDER_IDS["SCOUTER"]` | `416fa36a-...` (1.6 Scouter)<br/>`2484da3e-...` (91-05. SCOUTER 인수인계) | Scouter(DIR) 아키텍처, Grafana/Niffler 관제, Jenkins 설정, 헬스체크 런북 |
-| `WORK_PLAN_FOLDER_IDS` | `1c157d71-...` (DQA 26년)<br/>`199ced85-...` (DHS/Scouter 26년) | 과제별 최신 작업계획서 문서를 실시간 조회하는 상위 폴더 ID |
-
-### 2.3 Outline 사용되는 주요 API 엔드포인트
-- **`POST /api/collections.documents`**: 컬렉션 전체 하위 문서 트리 구조를 조회하여 과제별 문서를 동적으로 발굴합니다.
-- **`POST /api/documents.info`**: 특정 문서 UUID의 마크다운 원문(`text`), 제목(`title`), URL(`url`), 수정일(`updatedAt`)을 가져옵니다.
-- **`POST /api/documents.search`**: 키워드 기반으로 위키 문서를 전문 검색합니다.
-- **`GET /api/attachments.redirect?id={UUID}`**: 문서 내 첨부된 아키텍처 다이어그램 이미지를 `Authorization: Bearer {OUTLINE_API_KEY}` 헤더로 조회하여 온보딩 포털(`/api/onboarding/attachment/{id}`)로 프록시 서빙합니다.
+### 사전 준비 (필수 조건)
+* `gcloud` CLI 설치 및 로그인 완료 (`gcloud auth login`)
+* 신규 GCP 프로젝트(`NEW_PROJECT_ID`)에 **결제 계정(Billing Account)** 연결 완료
+* 작업 계정에 신규 프로젝트의 `roles/owner` 또는 (`roles/serviceusage.serviceUsageAdmin`, `roles/resourcemanager.projectIamAdmin`, `roles/datastore.owner`, `roles/run.admin`, `roles/storage.admin`) 권한 보유
 
 ---
 
-## 💬 3. Slack API 연동 및 슬랙 데이터 다운로드 파이프라인
+### Step 1: 신규 GCP 프로젝트 필수 API 활성화 (9종)
 
-메인 에이전트가 과거 장애 대응 이력, 권한/방화벽/프록시 설정 사례, 최근 수행 작업을 답변할 수 있는 핵심 원천은 **사내 운영 슬랙 채널의 스레드 히스토리**입니다.
+Cloud Run 소스 빌드/배포, Firestore(Native + Vector), Vertex AI(Gemini 4 / 3.5 / Embedding), GCS 이관에 필요한 API를 모두 활성화합니다.
 
-### 3.1 Slack App 생성 및 권한(Bot Token Scopes) 설정
-1. [Slack API 관리 콘솔](https://api.slack.com/apps)에 접속하여 **[Create New App]** → **From scratch**를 선택합니다.
-2. **OAuth & Permissions** 메뉴의 **Scopes (Bot Token Scopes)** 섹션에서 아래 권한을 추가합니다:
-   - `channels:read` (퍼블릭 채널 목록 조회)
-   - `channels:history` (퍼블릭 채널 메시지 및 스레드 댓글 읽기)
-   - `groups:read` (프라이빗 운영 채널 목록 조회)
-   - `groups:history` (프라이빗 운영 채널 메시지 및 스레드 댓글 읽기)
-   - `users:read` (작성자 User ID `<@U...>`를 실제 이름으로 매핑)
-3. 워크스페이스에 앱을 설치(**Install to Workspace**)하고 **`xoxb-...` 형태의 Bot User OAuth Token**을 발급받습니다.
-4. 데이터를 수집할 대상 채널에 해당 Slack 봇을 초대합니다 (`/invite @봇이름`).
+#### Windows PowerShell
+```powershell
+$NEW_PROJECT_ID = "your-new-gcp-project-id"
+$REGION = "asia-northeast3"
 
-### 3.2 과제별 수집 대상 핵심 슬랙 채널 (`PROJECT_OPS_CHANNELS`)
-| 과제 구분 | 수집 대상 슬랙 채널명 | 주요 용도 |
+gcloud config set project $NEW_PROJECT_ID
+
+gcloud services enable `
+  run.googleapis.com `
+  cloudbuild.googleapis.com `
+  artifactregistry.googleapis.com `
+  firestore.googleapis.com `
+  aiplatform.googleapis.com `
+  storage.googleapis.com `
+  cloudresourcemanager.googleapis.com `
+  iam.googleapis.com `
+  logging.googleapis.com `
+  --project=$NEW_PROJECT_ID
+```
+
+#### Linux / Cloud Shell (Bash)
+```bash
+NEW_PROJECT_ID="your-new-gcp-project-id"
+REGION="asia-northeast3"
+
+gcloud config set project "${NEW_PROJECT_ID}"
+
+gcloud services enable \
+  run.googleapis.com \
+  cloudbuild.googleapis.com \
+  artifactregistry.googleapis.com \
+  firestore.googleapis.com \
+  aiplatform.googleapis.com \
+  storage.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  iam.googleapis.com \
+  logging.googleapis.com \
+  --project="${NEW_PROJECT_ID}"
+```
+
+---
+
+### Step 2: Firestore 데이터베이스 생성 · 기존 데이터 이관 · 768차원 벡터 인덱스 생성
+
+> **주의:** 기존 프로젝트의 `slack_embeddings` 컬렉션을 신규 프로젝트로 GCS 경유 복제할 때는 **양쪽 프로젝트의 Firestore Service Agent(`gcp-sa-firestore`)**에 GCS 버킷 접근 권한을 부여해야 `PERMISSION_DENIED` 없이 Export/Import가 성공합니다. (신규 슬랙 수집부터 진행하는 경우 아래 2.1과 2.4만 수행하고 5장의 수집/적재 스크립트를 실행합니다.)
+
+#### 2.1 신규 프로젝트 Firestore Native DB 및 마이그레이션용 임시 GCS 버킷 생성
+
+##### Windows PowerShell
+```powershell
+$OLD_PROJECT_ID = "turing-outrider-509407-d7"
+$NEW_PROJECT_ID = "your-new-gcp-project-id"
+$REGION = "asia-northeast3"
+$MIGRATION_BUCKET = "gs://${NEW_PROJECT_ID}-firestore-migration"
+
+# 1) 신규 프로젝트에 Firestore Native 모드 데이터베이스 생성 (서울 리전)
+gcloud firestore databases create `
+  --location=$REGION `
+  --type=firestore-native `
+  --project=$NEW_PROJECT_ID
+
+# 2) 임시 이관용 GCS 버킷 생성 (서울 리전)
+gcloud storage buckets create $MIGRATION_BUCKET `
+  --project=$NEW_PROJECT_ID `
+  --location=$REGION `
+  --uniform-bucket-level-access
+```
+
+##### Linux / Cloud Shell (Bash)
+```bash
+OLD_PROJECT_ID="turing-outrider-509407-d7"
+NEW_PROJECT_ID="your-new-gcp-project-id"
+REGION="asia-northeast3"
+MIGRATION_BUCKET="gs://${NEW_PROJECT_ID}-firestore-migration"
+
+gcloud firestore databases create \
+  --location="${REGION}" \
+  --type=firestore-native \
+  --project="${NEW_PROJECT_ID}"
+
+gcloud storage buckets create "${MIGRATION_BUCKET}" \
+  --project="${NEW_PROJECT_ID}" \
+  --location="${REGION}" \
+  --uniform-bucket-level-access
+```
+
+#### 2.2 양쪽 프로젝트 Firestore Service Agent에 GCS 버킷 권한 부여
+
+##### Windows PowerShell
+```powershell
+$OLD_NUM = (gcloud projects describe $OLD_PROJECT_ID --format="value(projectNumber)").Trim()
+$NEW_NUM = (gcloud projects describe $NEW_PROJECT_ID --format="value(projectNumber)").Trim()
+
+# 기존 프로젝트 Firestore 서비스 에이전트: Export 쓰기 권한
+gcloud storage buckets add-iam-policy-binding $MIGRATION_BUCKET `
+  --member="serviceAccount:service-${OLD_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" `
+  --role="roles/storage.objectAdmin"
+
+# 신규 프로젝트 Firestore 서비스 에이전트: Import 읽기 권한
+gcloud storage buckets add-iam-policy-binding $MIGRATION_BUCKET `
+  --member="serviceAccount:service-${NEW_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" `
+  --role="roles/storage.objectViewer"
+```
+
+##### Linux / Cloud Shell (Bash)
+```bash
+OLD_NUM=$(gcloud projects describe "${OLD_PROJECT_ID}" --format="value(projectNumber)")
+NEW_NUM=$(gcloud projects describe "${NEW_PROJECT_ID}" --format="value(projectNumber)")
+
+gcloud storage buckets add-iam-policy-binding "${MIGRATION_BUCKET}" \
+  --member="serviceAccount:service-${OLD_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" \
+  --role="roles/storage.objectAdmin"
+
+gcloud storage buckets add-iam-policy-binding "${MIGRATION_BUCKET}" \
+  --member="serviceAccount:service-${NEW_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" \
+  --role="roles/storage.objectViewer"
+```
+
+#### 2.3 `slack_embeddings` 컬렉션 Export → Import 실행
+
+```bash
+# 1) 기존 프로젝트에서 Export
+gcloud firestore export gs://${NEW_PROJECT_ID}-firestore-migration/slack_export \
+  --collection-ids=slack_embeddings \
+  --project=${OLD_PROJECT_ID}
+
+# 2) 신규 프로젝트로 Import
+gcloud firestore import gs://${NEW_PROJECT_ID}-firestore-migration/slack_export \
+  --project=${NEW_PROJECT_ID}
+```
+> *이관 완료 및 6단계 라이브 검증 통과 후에는 스토리지 비용 절감을 위해 임시 GCS 버킷(`gs://${NEW_PROJECT_ID}-firestore-migration`)을 삭제해도 무방합니다.*
+
+#### 2.4 Firestore 768차원 벡터 인덱스 생성 (필수)
+`FirestoreClient`가 `find_nearest(vector_field="embedding", distance_measure=DistanceMeasure.COSINE)` 벡터 검색을 수행할 수 있도록 인덱스를 생성합니다.
+
+##### Windows PowerShell
+```powershell
+gcloud firestore indexes composite create `
+  --project=$NEW_PROJECT_ID `
+  --collection-group=slack_embeddings `
+  --query-scope=COLLECTION `
+  --field-config='field-path=embedding,vector-config={"dimension":"768","flat":"{}"}'
+
+# 인덱스 빌드 상태 확인 (STATE가 READY가 될 때까지 대기)
+gcloud firestore indexes composite list --project=$NEW_PROJECT_ID
+```
+
+##### Linux / Cloud Shell (Bash)
+```bash
+gcloud firestore indexes composite create \
+  --project="${NEW_PROJECT_ID}" \
+  --collection-group=slack_embeddings \
+  --query-scope=COLLECTION \
+  --field-config=field-path=embedding,vector-config='{"dimension":"768","flat": "{}"}'
+
+gcloud firestore indexes composite list --project="${NEW_PROJECT_ID}"
+```
+> **참고:** 인덱스 빌드가 진행 중(`CREATING`)이거나 일시 미준비 상태여도 `FirestoreClient`는 자동으로 채널 하이브리드 검색 모드로 무중단 폴백합니다.
+
+---
+
+### Step 3: Cloud Run 런타임 및 소스 빌드 IAM 권한 설정 (가장 중요)
+
+> **⚠️ 실운영 장애 예방 필수 체크:**  
+> 신규 GCP 프로젝트에서 Cloud Run 런타임 서비스 계정에 **`roles/datastore.viewer`**(또는 `roles/datastore.user`) 권한이 빠져 있으면, 배포는 성공하더라도 런타임에서 **`403 Missing or insufficient permissions`** 오류가 발생하며 **사내 슬랙 검색 결과가 0건**으로 반환됩니다. 반드시 아래 권한을 부여한 뒤 배포하세요.
+
+#### 3.1 필수 IAM 역할 요약
+
+| 대상 서비스 계정 | 부여 역할 (IAM Role) | 용도 | 필수 여부 |
+| :--- | :--- | :--- | :--- |
+| Cloud Run 런타임 SA (`{PROJECT_NUM}-compute@developer.gserviceaccount.com` 또는 전용 SA) | **`roles/datastore.viewer`** *(쓰기 필요 시 `roles/datastore.user`)* | Firestore `slack_embeddings` 컬렉션 읽기 및 벡터 검색 | **필수** |
+| Cloud Run 런타임 SA | **`roles/aiplatform.user`** | Vertex AI `locations/global` Gemini 4 / 3.5 Flash Lite 호출 및 `text-embedding-004` 임베딩 생성 (별도 API 키 없이 ADC OAuth 자동 인증) | **필수** |
+| Cloud Build / 소스 배포 SA (`{PROJECT_NUM}-compute@...` 및 `{PROJECT_NUM}@cloudbuild.gserviceaccount.com`) | **`roles/run.builder`** | `gcloud run deploy --source .` 컨테이너 빌드 및 Cloud Run 배포 | **필수** |
+| Cloud Build / 소스 배포 SA | **`roles/artifactregistry.writer`** | `cloud-run-source-deploy` Artifact Registry 이미지 Push/정리 | **필수** |
+| Cloud Build / 소스 배포 SA | **`roles/logging.logWriter`** | Cloud Build 및 Cloud Run 로그 기록 | 권장 |
+
+#### 3.2 IAM 권한 일괄 부여 명령어 (기본 Compute 서비스 계정 기준)
+
+##### Windows PowerShell
+```powershell
+$NEW_PROJECT_ID = "your-new-gcp-project-id"
+$PROJECT_NUM = (gcloud projects describe $NEW_PROJECT_ID --format="value(projectNumber)").Trim()
+$RUNTIME_SA = "${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+$CLOUDBUILD_SA = "${PROJECT_NUM}@cloudbuild.gserviceaccount.com"
+
+# 1) Cloud Run 런타임 권한: Firestore 읽기(최소권한) + Vertex AI 호출
+gcloud projects add-iam-policy-binding $NEW_PROJECT_ID --member="serviceAccount:${RUNTIME_SA}" --role="roles/datastore.viewer" --condition=None --quiet
+gcloud projects add-iam-policy-binding $NEW_PROJECT_ID --member="serviceAccount:${RUNTIME_SA}" --role="roles/aiplatform.user" --condition=None --quiet
+
+# 2) Cloud Run --source 배포(Cloud Build / Artifact Registry / Logging) 권한
+gcloud projects add-iam-policy-binding $NEW_PROJECT_ID --member="serviceAccount:${RUNTIME_SA}" --role="roles/run.builder" --condition=None --quiet
+gcloud projects add-iam-policy-binding $NEW_PROJECT_ID --member="serviceAccount:${RUNTIME_SA}" --role="roles/artifactregistry.writer" --condition=None --quiet
+gcloud projects add-iam-policy-binding $NEW_PROJECT_ID --member="serviceAccount:${RUNTIME_SA}" --role="roles/logging.logWriter" --condition=None --quiet
+gcloud projects add-iam-policy-binding $NEW_PROJECT_ID --member="serviceAccount:${CLOUDBUILD_SA}" --role="roles/cloudbuild.builds.builder" --condition=None --quiet
+
+# 3) 부여 결과 확인
+gcloud projects get-iam-policy $NEW_PROJECT_ID `
+  --flatten="bindings[].members" `
+  --filter="bindings.members:${RUNTIME_SA}" `
+  --format="table(bindings.role,bindings.members)"
+```
+
+##### Linux / Cloud Shell (Bash)
+```bash
+NEW_PROJECT_ID="your-new-gcp-project-id"
+PROJECT_NUM=$(gcloud projects describe "${NEW_PROJECT_ID}" --format="value(projectNumber)")
+RUNTIME_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
+CLOUDBUILD_SA="${PROJECT_NUM}@cloudbuild.gserviceaccount.com"
+
+for ROLE in roles/datastore.viewer roles/aiplatform.user roles/run.builder roles/artifactregistry.writer roles/logging.logWriter; do
+  gcloud projects add-iam-policy-binding "${NEW_PROJECT_ID}" \
+    --member="serviceAccount:${RUNTIME_SA}" \
+    --role="${ROLE}" --condition=None --quiet
+done
+
+gcloud projects add-iam-policy-binding "${NEW_PROJECT_ID}" \
+  --member="serviceAccount:${CLOUDBUILD_SA}" \
+  --role="roles/cloudbuild.builds.builder" --condition=None --quiet
+
+gcloud projects get-iam-policy "${NEW_PROJECT_ID}" \
+  --flatten="bindings[].members" \
+  --filter="bindings.members:${RUNTIME_SA}" \
+  --format="table(bindings.role,bindings.members)"
+```
+
+> **선택 (보안 강화 — 전용 서비스 계정 사용 시):**  
+> 기본 Compute SA 대신 전용 런타임 SA(예: `bda-agent-run@NEW_PROJECT_ID.iam.gserviceaccount.com`)를 생성해 `roles/datastore.viewer`와 `roles/aiplatform.user`만 부여하고, `gcloud run deploy` 명령에 `--service-account=bda-agent-run@NEW_PROJECT_ID.iam.gserviceaccount.com` 옵션을 추가하면 더욱 엄격한 최소 권한 격리가 가능합니다.
+
+---
+
+### Step 4: 환경변수 및 배포 스크립트의 프로젝트 ID 변경 체크리스트
+
+타 프로젝트 이관 시 수정해야 할 파일은 아래 **3개 파일**입니다. (`main_agent_service/frontend/index.html`은 `projectId`가 비어 있으면 서버의 `GOOGLE_CLOUD_PROJECT`/`FIRESTORE_PROJECT_ID`를 자동 사용하므로 프론트엔드 코드를 수정할 필요가 없습니다.)
+
+| 대상 파일 | 변경 항목 | 비고 |
 | :--- | :--- | :--- |
-| **DQA** | `cloit-in-dqa`, `dqa_bespin_ops`, `dqa-정규잡-운영`, `dqa-ingest-ops`, `dqa-mits`, `cloit-in-dqa-monitor`, `dqa-gcp-alarm` | DQA TA/DE 운영 요청, 고객사 협업, 정규 배치/수집 이슈, 보안점검 |
-| **DHS** | `dhs-op`, `dhs-jira-noti`, `dhs-data-ops`, `scouter-service-alert`, `cloit-in-devops` | DHS 운영 문의, Jira 티켓 알림, 데이터/인프라 작업 논의 |
-| **SCOUTER** | `dhs-op`, `dhs-jira-noti`, `scouter-service-alert`, `cloit-in-devops`, `cloit-in-all` | Scouter(DIR) 서비스 알람, 배포/인프라 변경, 장애 대응 |
-| **BDA 공통** | `cloit-in-sa`, `cloit-in-devops`, `sadmin`, `sa-ops`, `sa-service-ops`, `cloit-in-bda-ta` | 공통 데브옵스(Grafana, ArgoCD, Jenkins), 전사 보안취약점 대응 |
+| `main_agent_service/.env` | `GOOGLE_CLOUD_PROJECT=NEW_PROJECT_ID`<br/>`FIRESTORE_PROJECT_ID=NEW_PROJECT_ID`<br/>`FIRESTORE_COLLECTION=slack_embeddings`<br/>`OUTLINE_API_KEY=ol_api_...`<br/>`VERTEX_GEMINI_API_KEY=` *(ADC 사용 시 공백 권장)* | `.env.example` 복사 후 작성 |
+| `main_agent_service/deploy_cloudrun.bat` | `set PROJECT_ID=NEW_PROJECT_ID`<br/>`set REGION=asia-northeast3` | 배포 시 `.env` 값을 읽어 Cloud Run `--set-env-vars`로 자동 주입 |
+| `onboarding_service/deploy_cloudrun.bat` | `set PROJECT_ID=NEW_PROJECT_ID`<br/>`set REGION=asia-northeast3` | `bda-doc-agent`의 배포 URL을 자동 조회해 `MAIN_AGENT_URL`로 주입 |
 
-### 3.3 슬랙 채널 메시지 및 스레드 댓글 다운로드 스크립트 (`download_slack_threads.py`)
-`FirestoreClient`가 스레드 문맥과 댓글 시각(`• [YYYY-MM-DD HH:MM:SS 작성자]: ...`)을 정확히 파싱할 수 있도록, 루트 메시지와 대댓글(`conversations.replies`)을 하나의 스레드 문서로 병합하여 JSONL로 저장하는 표준 수집 코드입니다.
+#### `main_agent_service/.env` 작성 예시
+```ini
+OUTLINE_API_KEY=ol_api_발급받은키입력
+OUTLINE_API_URL=https://docs.opsman.kr/api
+OUTLINE_VERIFY_SSL=true
+OUTLINE_READ_ONLY=true
 
+GOOGLE_CLOUD_PROJECT=NEW_PROJECT_ID
+FIRESTORE_PROJECT_ID=NEW_PROJECT_ID
+FIRESTORE_COLLECTION=slack_embeddings
+FIRESTORE_EMBEDDING_MODEL=text-embedding-004
+
+# Cloud Run SA에 roles/aiplatform.user가 있으면 비워두어도 ADC OAuth로 Gemini 4 / 3.5 정상 호출
+VERTEX_GEMINI_API_KEY=
+```
+
+---
+
+### Step 5: Cloud Run 배포 실행
+
+#### 방법 A: Windows 통합 배포 스크립트 (권장)
+프로젝트 루트(`bda_doc_agent_app/`)에서 실행하면 `bda-doc-agent` → `bda-onboarding-portal` 순서로 배포하고, 최신 2개 리비전/이미지만 유지하도록 자동 정리합니다.
+
+```powershell
+.\deploy_cloudrun.bat
+```
+
+개별 서비스만 재배포할 경우:
+```powershell
+.\main_agent_service\deploy_cloudrun.bat
+.\onboarding_service\deploy_cloudrun.bat
+```
+
+#### 방법 B: Linux / macOS / Cloud Shell 직접 배포 (`gcloud run deploy`)
+
+```bash
+NEW_PROJECT_ID="your-new-gcp-project-id"
+REGION="asia-northeast3"
+OUTLINE_API_KEY="ol_api_발급받은키입력"
+
+# 1) 메인 BDA Agent 배포 (bda-doc-agent)
+cd main_agent_service
+gcloud run deploy bda-doc-agent \
+  --source . \
+  --project "${NEW_PROJECT_ID}" \
+  --region "${REGION}" \
+  --platform managed \
+  --allow-unauthenticated \
+  --memory 1Gi \
+  --cpu 1 \
+  --timeout 300 \
+  --set-env-vars "GOOGLE_CLOUD_PROJECT=${NEW_PROJECT_ID},FIRESTORE_PROJECT_ID=${NEW_PROJECT_ID},FIRESTORE_COLLECTION=slack_embeddings,OUTLINE_API_URL=https://docs.opsman.kr/api,OUTLINE_API_KEY=${OUTLINE_API_KEY},OUTLINE_VERIFY_SSL=true,OUTLINE_READ_ONLY=true,VERTEX_GEMINI_API_KEY="
+
+# 배포된 메인 Agent URL 자동 조회
+MAIN_URL=$(gcloud run services describe bda-doc-agent --project "${NEW_PROJECT_ID}" --region "${REGION}" --format="value(status.url)")
+echo "Main Agent URL: ${MAIN_URL}"
+
+# 2) 온보딩 포털 배포 (bda-onboarding-portal)
+cd ../onboarding_service
+gcloud run deploy bda-onboarding-portal \
+  --source . \
+  --project "${NEW_PROJECT_ID}" \
+  --region "${REGION}" \
+  --platform managed \
+  --allow-unauthenticated \
+  --memory 512Mi \
+  --cpu 1 \
+  --timeout 300 \
+  --set-env-vars "MAIN_AGENT_URL=${MAIN_URL},MAIN_AGENT_PUBLIC_URL=${MAIN_URL}"
+```
+
+> **사내 폐쇄/인증 접근 전환 시:** 외부 비인증 접속을 막아야 하는 환경이라면 `--allow-unauthenticated` 대신 `--no-allow-unauthenticated`로 배포하고, Cloud Run Invoker 권한(`roles/run.invoker`)을 허용할 사용자 그룹 및 `bda-onboarding-portal` 서비스 계정에 부여합니다.
+
+---
+
+### Step 6: 배포 후 라이브 검증 체크리스트 (필수)
+
+배포 직후 아래 4가지를 확인하면 이관이 100% 정상 완료된 것입니다.
+
+#### 1) 헬스 체크 (`/api/health`) — 프로젝트 ID · 지원 모델 확인
+```powershell
+$MAIN_URL = (gcloud run services describe bda-doc-agent --project=$NEW_PROJECT_ID --region=asia-northeast3 --format="value(status.url)").Trim()
+Invoke-RestMethod "$MAIN_URL/api/health" | ConvertTo-Json -Depth 4
+```
+* **통과 기준:** `"status": "ok"`, `"firestore_project": "NEW_PROJECT_ID"`, `"supported_models"`에 `gemini-4-hydrogen` 포함
+
+#### 2) 종단간 Q&A 호출 (`/api/chat`) — 의도 분석 · Outline · Firestore 슬랙 검색 동시 검증
+```powershell
+$body = @{
+  session_id = "migration_smoke_check"
+  message    = "최근 취약점 조치 내역 정리해줘"
+} | ConvertTo-Json -Compress
+
+$res = Invoke-RestMethod -Uri "$MAIN_URL/api/chat" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
+Write-Host "Subagent:" $res.subagent
+Write-Host "Outline refs:" $res.references.Count "| Firestore refs:" $res.firestore_references.Count
+Write-Host "Step1:" $res.execution_steps[0].step
+```
+* **통과 기준:**
+  * `Subagent`: `TechSupportQASubAgent`
+  * `Outline refs >= 1` **AND** **`Firestore refs >= 1`** (만약 `Firestore refs == 0`이면 아래 3번 로그 확인!)
+  * `Step1`에 `🧠 질문 의도 분석: ...` 표시
+
+#### 3) Cloud Run 에러 로그 점검 (403 IAM 누락 즉시 탐지)
+```bash
+gcloud logging read \
+  'resource.type=cloud_run_revision AND resource.labels.service_name=bda-doc-agent' \
+  --project="${NEW_PROJECT_ID}" --limit=25 --format="value(timestamp,severity,textPayload)"
+```
+* **통과 기준:** `403 Missing or insufficient permissions` 로그가 없어야 함
+
+#### 4) 온보딩 포털 연동 확인
+```powershell
+$OB_URL = (gcloud run services describe bda-onboarding-portal --project=$NEW_PROJECT_ID --region=asia-northeast3 --format="value(status.url)").Trim()
+Invoke-RestMethod "$OB_URL/api/health" | ConvertTo-Json -Depth 3
+```
+* 브라우저에서 `$OB_URL` 접속 후 과제별 문서 본문/아키텍처 다이어그램 이미지 로딩 및 우측 AI 멘토 채팅 응답 확인
+
+---
+
+## 🤖 3. Gemini 4 / Vertex AI 인증 및 하이브리드 의도 분석 구성
+
+### 3.1 모델별 역할 및 엔드포인트 라우팅 (`gemini_client.py`)
+* **최종 답변/작업계획서 생성 기본 모델:** `gemini-4-hydrogen` (UI `[⚙️ AI 연결 설정]`에서 `gemini-4-argon`, `gemini-4-carbon`, `gemini-3.8-flash` 등으로 전환 가능)
+* **질문 의도·맥락·방향 분석 전용 고속 모델:** `gemini-3.5-flash-lite` (Vertex AI/ADC 환경, 약 1~2초 소요; AI Studio 키 환경은 `gemini-2.5-flash` 자동 선택, 5.5초 타임아웃 시 규칙 엔진 무중단 폴백)
+* **Vertex AI 글로벌 엔드포인트:** Gemini 4 계열(`gemini-4-*`)은 리전 경로가 아닌 **`https://aiplatform.googleapis.com/v1/projects/{PROJECT_ID}/locations/global/publishers/google/models/{MODEL}:generateContent`** 경로로 자동 라우팅됩니다.
+
+### 3.2 3가지 AI 인증 모드 우선순위
+1. **서버 ADC OAuth 무키 인증 (Cloud Run 운영 권장):** `VERTEX_GEMINI_API_KEY`를 비워두면 Cloud Run 런타임 SA의 `roles/aiplatform.user` 메타데이터 OAuth 토큰(`__VERTEX_ADC__`)으로 자동 인증합니다.
+2. **Vertex AI / Agent Platform API 키 (`AQ.*`):** 환경변수 `VERTEX_GEMINI_API_KEY` 또는 메인 UI `[⚙️ AI 연결 설정]`에 저장 시 `x-goog-api-key` 헤더로 글로벌 엔드포인트를 호출합니다.
+3. **Google AI Studio API 키 (`AIza...`):** 메인 UI `[⚙️ AI 연결 설정]`에서 저장 시 `generativelanguage.googleapis.com`으로 호출하며, 서버 중앙 설정(`data/server_ai_config.json`)에 저장되어 온보딩 포털 다중 사용자가 공유합니다.
+
+---
+
+## 🔗 4. 사내 Outline 위키(Wiki) 연동 상세 가이드
+
+### 4.1 Outline API Key 발급 및 환경변수 설정
+1. 사내 Outline 위키(`https://docs.opsman.kr`) 로그인 → 좌측 하단 프로필 → **Settings** → **API** → **[New API Key]** (`ol_api_...`).
+2. `main_agent_service/.env`에 `OUTLINE_API_KEY` 설정 (`OUTLINE_READ_ONLY=true` 유지).
+
+### 4.2 Outline 컬렉션 및 과제별 폴더 ID 구조 (`main_agent_service/backend/outline_client.py` 최신 기준)
+타 Outline 인스턴스나 컬렉션으로 이관할 때 아래 상수를 변경합니다.
+
+| 상수명 | 현재 코드 설정값 (UUID) | 설명 |
+| :--- | :--- | :--- |
+| `BDA_COLLECTION_ID` | `48c972c5-c475-46c4-8b61-474d7fc6f204` | `[삼성전자] BigData Analytics` 전체 컬렉션 ID (`collections.documents` 트리 조회용) |
+| `PROJECT_ROOT_FOLDER_IDS["COMMON"]` | `3366ec94-07d7-4e30-937a-edff28a1f667` (0. 프로젝트 관리)<br/>`c5ba49d1-e4df-41b3-8318-07225bcfeeb7` (Onboarding)<br/>`9832f4db-8c8a-4fe8-99c1-130e13075077` (2. DevOps > Cloud) | Day-1 공통 환경 세팅, 티켓/배포 원칙, 리소스 네이밍 규칙 |
+| `PROJECT_ROOT_FOLDER_IDS["DQA"]` | `f2b40bb5-c4d4-4872-b4a4-5a8d48edc770` (1.5 DQA)<br/>`1d359593-134b-40be-aa34-fe04a76e9e1f` (91-02. DQA 인수인계)<br/>`933980c9-e939-4e09-91ca-47e791ed2f07` (Onboarding 정리) | DQA 아키텍처(TA/DE), CL/Regular 파이프라인, 게이트웨이, 모니터링, 인수인계서 |
+| `PROJECT_ROOT_FOLDER_IDS["DHS"]` | `6cc1058d-aacd-44fd-a9dd-3398f55a1bf9` (1.7 DHS)<br/>`416fa36a-9006-4f55-b947-6b117e6921b6` (1.6 Scouter 내 DHS 문서)<br/>`2484da3e-a18e-4f81-8330-9dd38b32114d` (91-05. SCOUTER 인수인계) | DHS 아키텍처, SLO/SLI, 모니터링, 서버/SQL 목록, 인수인계서 |
+| `PROJECT_ROOT_FOLDER_IDS["SCOUTER"]` | `416fa36a-9006-4f55-b947-6b117e6921b6` (1.6 Scouter)<br/>`2484da3e-a18e-4f81-8330-9dd38b32114d` (91-05. SCOUTER 인수인계) | Scouter(DIR) 아키텍처, Grafana/Niffler 관제, Jenkins 설정, 헬스체크 런북 |
+| `WORK_PLAN_FOLDER_IDS` | `1c157d71-ecd9-4d1e-b85e-c6c8708d9682` (DQA 26년)<br/>`199ced85-ae23-4f48-8404-19202146a82a` (DHS/Scouter 26년) | 과제별 최신 작업계획서 실시간 목록 조회 상위 폴더 ID |
+
+### 4.3 주요 Outline API 엔드포인트
+* `POST /api/collections.documents` · `POST /api/documents.info` · `POST /api/documents.search` (병렬 6 동시성 쿼리)
+* `GET /api/attachments.redirect?id={UUID}`: 아키텍처 다이어그램 이미지를 백엔드(`/api/onboarding/attachment/{id}`)에서 프록시 서빙
+
+---
+
+## 💬 5. Slack 데이터 수집 · 임베딩 · Firestore 신규 적재 파이프라인 (선택)
+
+기존 Firestore 데이터를 Export/Import 하는 대신 **신규 슬랙 워크스페이스에서 처음부터 적재하거나 주기적 증분 업데이트**할 때 사용합니다.
+
+### 5.1 Slack App 권한 (Bot Token Scopes)
+1. [Slack API 콘솔](https://api.slack.com/apps) → **Create New App** → **OAuth & Permissions** → **Bot Token Scopes** 추가:
+   * 필수: `channels:read`, `channels:history`, `groups:read`, `groups:history`, `users:read`
+   * 선택 (첨부 `.xlsx`/`.csv`·이미지 표 OCR 파싱 확장 시): `files:read`
+2. 워크스페이스 설치 후 `xoxb-...` 토큰 발급, 수집 대상 채널에 봇 초대(`/invite @봇이름`).
+
+> **엑셀 표 복사·붙여넣기 참고:**  
+> * 슬랙 본문/댓글에 **텍스트(탭 `\t` 구분 표)**로 붙여넣어진 내용은 `message.text`에 그대로 저장되어 Firestore 검색·임베딩에 자동 반영됩니다.  
+> * 슬랙 기본 동작으로 **PNG 이미지 캡처**로 올라간 표, **첨부 `.xlsx` 파일**, **Slack `blocks(type="table")`**는 순수 `message.text`에 포함되지 않으므로, 수집 스크립트 확장 시 `files:read` + `openpyxl`/Gemini Vision OCR + `blocks` 파싱을 추가해 `text`에 병합해야 합니다.
+
+### 5.2 과제별 핵심 수집 대상 채널 (`PROJECT_OPS_CHANNELS`)
+| 과제 구분 | 수집 대상 슬랙 채널명 |
+| :--- | :--- |
+| **DQA** | `cloit-in-dqa`, `dqa_bespin_ops`, `dqa-정규잡-운영`, `dqa-ingest-ops`, `dqa-mits`, `cloit-in-dqa-monitor`, `dqa-gcp-alarm`, `dqa-profile-alarm` |
+| **DHS** | `dhs-op`, `dhs-jira-noti`, `dhs-data-ops`, `scouter-service-alert`, `cloit-in-devops` |
+| **SCOUTER** | `dhs-op`, `dhs-jira-noti`, `scouter-service-alert`, `cloit-in-devops`, `cloit-in-all` |
+| **BDA 공통** | `cloit-in-sa`, `cloit-in-devops`, `sadmin`, `sa-ops`, `sa-service-ops`, `cloit-in-bda-ta` |
+
+### 5.3 Firestore `slack_embeddings` 문서 스키마
+| 필드명 | 타입 | 설명 |
+| :--- | :--- | :--- |
+| `channel` | `string` | 슬랙 채널명 (`FieldFilter("channel", "in", ...)` 10개 단위 분할 조회 대상) |
+| `author` | `string` | 루트 메시지 작성자명 |
+| `created_at` | `string` | 루트 메시지 작성 시각 KST (`YYYY-MM-DD HH:MM:SS`) |
+| `thread_ts` | `string` | 슬랙 원본 타임스탬프 |
+| `reply_count` | `number` | 스레드 댓글 수 |
+| `summary` | `string` | 첫 줄 요약 (최대 160자) |
+| `text` | `string` | 루트 본문 + `--- 스레드 댓글 (N개) ---` + `• [YYYY-MM-DD HH:MM:SS 작성자]: ...` 통합 원문 |
+| `embedding` | `Vector(768)` | `text-embedding-004` 768차원 `google.cloud.firestore_v1.vector.Vector` |
+
+### 5.4 슬랙 수집(`download_slack_threads.py`) & 임베딩 적재(`embed_and_upload_firestore.py`)
 ```python
-import os
-import json
-import time
-import datetime
-import httpx
+# download_slack_threads.py — 슬랙 루트 메시지 + 댓글을 JSONL로 추출
+import os, json, time, datetime, httpx
 
 SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN", "xoxb-your-slack-bot-token")
 TARGET_CHANNELS = [
     "cloit-in-dqa", "dqa_bespin_ops", "dqa-정규잡-운영", "dqa-ingest-ops", "dqa-mits",
     "dhs-op", "dhs-jira-noti", "dhs-data-ops", "scouter-service-alert",
-    "cloit-in-devops", "sadmin", "cloit-in-sa", "sa-ops"
+    "cloit-in-devops", "sadmin", "cloit-in-sa", "sa-ops", "sa-service-ops", "cloit-in-bda-ta",
 ]
 HEADERS = {"Authorization": f"Bearer {SLACK_BOT_TOKEN}"}
-
 
 def ts_to_kst_str(ts_val: str) -> str:
     dt = datetime.datetime.fromtimestamp(float(ts_val), tz=datetime.timezone(datetime.timedelta(hours=9)))
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
-
 def fetch_user_map(client: httpx.Client) -> dict:
-    users = {}
-    cursor = None
+    users, cursor = {}, None
     while True:
-        params = {"limit": 200}
-        if cursor:
-            params["cursor"] = cursor
-        r = client.get("https://slack.com/api/users.list", headers=HEADERS, params=params).json()
+        r = client.get("https://slack.com/api/users.list", headers=HEADERS, params={"limit": 200, **({"cursor": cursor} if cursor else {})}).json()
         for m in r.get("members", []):
-            uid = m.get("id")
-            profile = m.get("profile", {})
-            users[uid] = profile.get("real_name") or profile.get("display_name") or m.get("name") or uid
+            p = m.get("profile", {})
+            users[m.get("id")] = p.get("real_name") or p.get("display_name") or m.get("name") or m.get("id")
         cursor = r.get("response_metadata", {}).get("next_cursor")
         if not cursor:
             break
     return users
 
-
 def fetch_channel_id_map(client: httpx.Client) -> dict:
-    ch_map = {}
-    cursor = None
+    ch_map, cursor = {}, None
     while True:
-        params = {"types": "public_channel,private_channel", "limit": 200}
-        if cursor:
-            params["cursor"] = cursor
-        r = client.get("https://slack.com/api/conversations.list", headers=HEADERS, params=params).json()
+        r = client.get("https://slack.com/api/conversations.list", headers=HEADERS, params={"types": "public_channel,private_channel", "limit": 200, **({"cursor": cursor} if cursor else {})}).json()
         for ch in r.get("channels", []):
             ch_map[ch["name"]] = ch["id"]
         cursor = r.get("response_metadata", {}).get("next_cursor")
@@ -202,117 +584,60 @@ def fetch_channel_id_map(client: httpx.Client) -> dict:
             break
     return ch_map
 
-
 def download_channel_threads(output_jsonl: str = "slack_threads_export.jsonl"):
     with httpx.Client(timeout=20.0) as client, open(output_jsonl, "w", encoding="utf-8") as out_f:
-        user_map = fetch_user_map(client)
-        ch_map = fetch_channel_id_map(client)
-
+        user_map, ch_map = fetch_user_map(client), fetch_channel_id_map(client)
         for ch_name in TARGET_CHANNELS:
             ch_id = ch_map.get(ch_name)
             if not ch_id:
-                print(f"[SKIP] 채널을 찾을 수 없음: {ch_name}")
                 continue
-
-            print(f"[COLLECT] #{ch_name} ({ch_id}) 수집 시작...")
             cursor = None
             while True:
-                params = {"channel": ch_id, "limit": 100}
-                if cursor:
-                    params["cursor"] = cursor
-                res = client.get("https://slack.com/api/conversations.history", headers=HEADERS, params=params).json()
-                messages = res.get("messages", [])
-
-                for msg in messages:
-                    # 스레드 댓글이면서 루트가 아닌 메시지는 건너뜀 (루트에서 replies로 일괄 수집)
-                    thread_ts = msg.get("thread_ts")
+                res = client.get("https://slack.com/api/conversations.history", headers=HEADERS, params={"channel": ch_id, "limit": 100, **({"cursor": cursor} if cursor else {})}).json()
+                for msg in res.get("messages", []):
                     ts = msg.get("ts")
-                    if thread_ts and thread_ts != ts:
+                    if msg.get("thread_ts") and msg.get("thread_ts") != ts:
                         continue
-
                     author = user_map.get(msg.get("user", ""), msg.get("username", "담당자"))
                     created_at = ts_to_kst_str(ts)
                     root_text = (msg.get("text") or "").strip()
                     reply_count = int(msg.get("reply_count") or 0)
-
-                    full_text = f"[{created_at}] {author} (#{ch_name}):\n{root_text}"
-
-                    # 스레드 댓글이 존재하면 conversations.replies 호출하여 병합
+                    full_text = f"[채널: #{ch_name} | 일시: {created_at} | 작성자: {author}]\n내용: {root_text}"
                     if reply_count > 0:
-                        time.sleep(0.6)  # Slack API Tier 3 Rate Limit 준수
-                        rep_res = client.get(
-                            "https://slack.com/api/conversations.replies",
-                            headers=HEADERS,
-                            params={"channel": ch_id, "ts": ts, "limit": 100},
-                        ).json()
-                        replies = rep_res.get("messages", [])[1:]  # 첫 번째(루트) 제외
+                        time.sleep(0.6)
+                        rep_res = client.get("https://slack.com/api/conversations.replies", headers=HEADERS, params={"channel": ch_id, "ts": ts, "limit": 100}).json()
+                        replies = rep_res.get("messages", [])[1:]
                         if replies:
-                            reply_lines = [f"\n\n--- 스레드 댓글 ({len(replies)}건) ---"]
+                            lines = [f"\n\n--- 스레드 댓글 ({len(replies)}개) ---"]
                             for rep in replies:
                                 r_author = user_map.get(rep.get("user", ""), rep.get("username", "담당자"))
-                                r_time = ts_to_kst_str(rep.get("ts", ts))
-                                r_text = (rep.get("text") or "").strip()
-                                reply_lines.append(f"• [{r_time} {r_author}]: {r_text}")
-                            full_text += "\n".join(reply_lines)
-
-                    doc_record = {
+                                lines.append(f"• [{ts_to_kst_str(rep.get('ts', ts))} {r_author}]: {(rep.get('text') or '').strip()}")
+                            full_text += "\n".join(lines)
+                    out_f.write(json.dumps({
                         "id": f"{ch_name}_{ts.replace('.', '_')}",
-                        "channel": ch_name,
-                        "author": author,
-                        "created_at": created_at,
-                        "thread_ts": ts,
-                        "reply_count": reply_count,
-                        "summary": root_text.split("\n")[0][:160],
-                        "text": full_text,
-                    }
-                    out_f.write(json.dumps(doc_record, ensure_ascii=False) + "\n")
-
+                        "channel": ch_name, "author": author, "created_at": created_at,
+                        "thread_ts": ts, "reply_count": reply_count,
+                        "summary": root_text.split("\n")[0][:160], "text": full_text,
+                    }, ensure_ascii=False) + "\n")
                 cursor = res.get("response_metadata", {}).get("next_cursor")
                 if not cursor:
                     break
                 time.sleep(0.5)
 
-
 if __name__ == "__main__":
     download_channel_threads()
 ```
 
----
-
-## 🧠 4. 텍스트 임베딩 생성 및 Firestore 적재 · 벡터 인덱스 구축
-
-수집된 슬랙 스레드 JSONL 데이터를 **Vertex AI `text-embedding-004` (768차원)** 모델로 임베딩하여 Google Cloud Firestore(`slack_embeddings` 컬렉션)에 적재합니다.
-
-### 4.1 Firestore `slack_embeddings` 컬렉션 문서 스키마
-[`firestore_client.py`](file:///c:/workspace/work_projects/bda_doc_agent_app/main_agent_service/backend/firestore_client.py)에서 조회하는 필수 필드 구조는 다음과 같습니다.
-
-| 필드명 | 타입 | 설명 및 예시 |
-| :--- | :--- | :--- |
-| `channel` | `string` | 슬랙 채널명 (예: `"cloit-in-dqa"`, `"dhs-op"`, `"sadmin"`) — 채널 필터링 인덱스 대상 |
-| `author` | `string` | 루트 메시지 작성자명 (예: `"홍길동"`) |
-| `created_at` | `string` | 루트 메시지 작성 시각 KST (예: `"2026-10-25 14:22:10"`) |
-| `thread_ts` | `string` | 슬랙 원본 타임스탬프 (예: `"1729833730.123456"`) |
-| `reply_count` | `number` | 스레드 댓글 수 (예: `5`) |
-| `summary` | `string` | 스레드 첫 줄 요약 텍스트 (최대 160자, 중복 알람 제거 및 제목 표시용) |
-| `text` | `string` | 루트 본문 + `--- 스레드 댓글 (N건) ---` + `• [YYYY-MM-DD HH:MM:SS 작성자]: ...` 통합 원문 |
-| `embedding` | `Vector(768)` | `google.cloud.firestore_v1.vector.Vector` 타입으로 저장된 768차원 실수 배열 |
-
-### 4.2 Vertex AI 임베딩 생성 및 Firestore 일괄 적재 스크립트 (`embed_and_upload_firestore.py`)
-
 ```python
-import os
-import json
-import time
-import httpx
-import google.auth
+# embed_and_upload_firestore.py — Vertex AI text-embedding-004 임베딩 및 Firestore 적재
+import os, json, time, httpx, google.auth
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.cloud import firestore
 from google.cloud.firestore_v1.vector import Vector
 
-PROJECT_ID = os.getenv("FIRESTORE_PROJECT_ID", "turing-outrider-509407-d7")
+PROJECT_ID = os.getenv("FIRESTORE_PROJECT_ID", "your-new-gcp-project-id")
 COLLECTION_NAME = os.getenv("FIRESTORE_COLLECTION", "slack_embeddings")
-EMBEDDING_MODEL = "text-embedding-004"
-
+EMBEDDING_MODEL = os.getenv("FIRESTORE_EMBEDDING_MODEL", "text-embedding-004")
 
 def get_access_token() -> str:
     creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
@@ -320,178 +645,69 @@ def get_access_token() -> str:
         creds.refresh(GoogleAuthRequest())
     return creds.token
 
-
 def generate_embeddings_batch(texts: list[str], token: str) -> list[list[float]]:
-    url = (
-        f"https://aiplatform.googleapis.com/v1/projects/{PROJECT_ID}"
-        f"/locations/global/publishers/google/models/{EMBEDDING_MODEL}:predict"
-    )
-    instances = [{"content": (t or "")[:2000]} for t in texts]
+    url = f"https://aiplatform.googleapis.com/v1/projects/{PROJECT_ID}/locations/global/publishers/google/models/{EMBEDDING_MODEL}:predict"
     resp = httpx.post(
         url,
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        json={"instances": instances},
+        json={"instances": [{"content": (t or "")[:2000]} for t in texts]},
         timeout=30.0,
     )
     resp.raise_for_status()
-    preds = resp.json().get("predictions", [])
-    return [p["embeddings"]["values"] for p in preds]
-
+    return [p["embeddings"]["values"] for p in resp.json().get("predictions", [])]
 
 def upload_jsonl_to_firestore(input_jsonl: str = "slack_threads_export.jsonl"):
     db = firestore.Client(project=PROJECT_ID)
     col_ref = db.collection(COLLECTION_NAME)
     token = get_access_token()
-
-    records = []
     with open(input_jsonl, "r", encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                records.append(json.loads(line))
-
-    batch_size = 50
-    for i in range(0, len(records), batch_size):
-        chunk = records[i : i + batch_size]
-        texts_for_embed = [f"[{r['channel']}] {r['summary']}\n{r['text'][:1500]}" for r in chunk]
-        vectors = generate_embeddings_batch(texts_for_embed, token)
-
+        records = [json.loads(ln) for ln in f if ln.strip()]
+    for i in range(0, len(records), 50):
+        chunk = records[i : i + 50]
+        vectors = generate_embeddings_batch([f"[{r['channel']}] {r['summary']}\n{r['text'][:1500]}" for r in chunk], token)
         batch = db.batch()
         for rec, vec in zip(chunk, vectors):
-            doc_ref = col_ref.document(rec["id"])
-            payload = {
-                "channel": rec["channel"],
-                "author": rec["author"],
-                "created_at": rec["created_at"],
-                "thread_ts": rec["thread_ts"],
-                "reply_count": rec["reply_count"],
-                "summary": rec["summary"],
-                "text": rec["text"],
-                "embedding": Vector(vec),  # 반드시 Firestore Vector 타입으로 래핑하여 저장
-            }
-            batch.set(doc_ref, payload, merge=True)
+            batch.set(col_ref.document(rec["id"]), {**{k: rec[k] for k in ("channel", "author", "created_at", "thread_ts", "reply_count", "summary", "text")}, "embedding": Vector(vec), "dimension": 768}, merge=True)
         batch.commit()
-        print(f"[UPLOADED] {i + len(chunk)} / {len(records)} 완료")
+        print(f"[UPLOADED] {i + len(chunk)} / {len(records)}")
         time.sleep(0.2)
-
 
 if __name__ == "__main__":
     upload_jsonl_to_firestore()
-```
-
-### 4.3 Firestore 768차원 벡터 인덱스 생성 명령어
-Firestore에서 `find_nearest(vector_field="embedding", distance_measure=DistanceMeasure.COSINE)` 쿼리를 수행하려면 대상 GCP 프로젝트에서 아래 `gcloud` 명령어로 벡터 인덱스를 생성해야 합니다.
-
-```bash
-gcloud firestore indexes composite create \
-  --project=NEW_PROJECT_ID \
-  --collection-group=slack_embeddings \
-  --query-scope=COLLECTION \
-  --field-config=field-path=embedding,vector-config='{"dimension":"768","flat": "{}"}'
-```
-> **참고**: 벡터 인덱스 빌드가 진행 중(`currently building`)이거나 아직 생성되지 않은 상태에서도, [`FirestoreClient`](file:///c:/workspace/work_projects/bda_doc_agent_app/main_agent_service/backend/firestore_client.py#L296-L299)는 자동으로 `firestore_channel_hybrid`(운영 채널 인메모리 캐시 + 고신호 기술 키워드/스레드 가중치 검색) 모드로 무중단 전환되어 정상 답변을 제공합니다.
-
----
-
-## 🚀 5. 타 GCP 프로젝트로의 전체 이관(Migration) 단계별 가이드
-
-새로운 GCP 프로젝트(예: `NEW_PROJECT_ID`)로 본 시스템을 이관할 때 아래 5단계를 순서대로 수행합니다.
-
-### Step 1: 신규 GCP 프로젝트 필수 API 활성화
-```bash
-gcloud config set project NEW_PROJECT_ID
-
-gcloud services enable \
-  run.googleapis.com \
-  cloudbuild.googleapis.com \
-  artifactregistry.googleapis.com \
-  firestore.googleapis.com \
-  aiplatform.googleapis.com
-```
-
-### Step 2: Firestore 데이터베이스 생성 및 기존 슬랙 임베딩 데이터 이관
-기존 프로젝트(`turing-outrider-509407-d7`)의 `slack_embeddings` 데이터를 신규 프로젝트로 그대로 복제하려면 GCS 버킷을 경유하여 Export / Import를 수행합니다(또는 3~4장의 스크립트로 신규 적재).
-
-```bash
-# 1. 신규 프로젝트에 Firestore Native 모드 데이터베이스 생성 (서울 리전)
-gcloud firestore databases create --location=asia-northeast3 --type=firestore-native --project=NEW_PROJECT_ID
-
-# 2. 기존 프로젝트에서 GCS 버킷으로 백업 추출
-gcloud firestore export gs://YOUR_MIGRATION_BUCKET/firestore_export \
-  --collection-ids=slack_embeddings \
-  --project=turing-outrider-509407-d7
-
-# 3. 신규 프로젝트의 Firestore로 데이터 임포트
-gcloud firestore import gs://YOUR_MIGRATION_BUCKET/firestore_export \
-  --project=NEW_PROJECT_ID
-
-# 4. 신규 프로젝트에 768차원 벡터 인덱스 생성
-gcloud firestore indexes composite create \
-  --project=NEW_PROJECT_ID \
-  --collection-group=slack_embeddings \
-  --query-scope=COLLECTION \
-  --field-config=field-path=embedding,vector-config='{"dimension":"768","flat": "{}"}'
-```
-
-### Step 3: Cloud Run 기본 서비스 계정에 권한(IAM) 부여
-Cloud Run 컨테이너가 별도 JSON 키 파일 없이 ADC(Application Default Credentials)로 Firestore 조회 및 Vertex AI 임베딩 호출을 수행할 수 있도록 런타임 서비스 계정에 권한을 부여합니다.
-
-```bash
-# 프로젝트 번호 조회
-PROJECT_NUM=$(gcloud projects describe NEW_PROJECT_ID --format="value(projectNumber)")
-SA_EMAIL="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
-
-# Firestore 읽기/쓰기 및 Vertex AI 호출 권한 부여
-gcloud projects add-iam-policy-binding NEW_PROJECT_ID \
-  --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/datastore.user"
-
-gcloud projects add-iam-policy-binding NEW_PROJECT_ID \
-  --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/aiplatform.user"
-```
-
-### Step 4: 환경변수 및 배포 스크립트의 프로젝트 ID 변경
-1. [`main_agent_service/.env`](file:///c:/workspace/work_projects/bda_doc_agent_app/main_agent_service/.env):
-   ```ini
-   OUTLINE_API_KEY=ol_api_...
-   OUTLINE_API_URL=https://docs.opsman.kr/api
-   OUTLINE_VERIFY_SSL=true
-   OUTLINE_READ_ONLY=true
-   FIRESTORE_PROJECT_ID=NEW_PROJECT_ID
-   FIRESTORE_COLLECTION=slack_embeddings
-   VERTEX_GEMINI_API_KEY=AQ.Ab8...
-   ```
-2. [`main_agent_service/deploy_cloudrun.bat`](file:///c:/workspace/work_projects/bda_doc_agent_app/main_agent_service/deploy_cloudrun.bat) 및 [`onboarding_service/deploy_cloudrun.bat`](file:///c:/workspace/work_projects/bda_doc_agent_app/onboarding_service/deploy_cloudrun.bat) 상단의 `set PROJECT_ID=NEW_PROJECT_ID` 값을 신규 프로젝트 ID로 변경합니다.
-
-### Step 5: Cloud Run 배포 실행 및 동작 확인
-루트 폴더에서 통합 배포 스크립트를 실행하면 `main_agent_service`(`bda-doc-agent`) 배포 후 생성된 URL을 자동으로 조회하여 `onboarding_service`(`bda-onboarding-portal`)의 `MAIN_AGENT_URL` 환경변수로 주입해 배포합니다.
-
-```powershell
-.\deploy_cloudrun.bat
 ```
 
 ---
 
 ## 🧹 6. 빌드/리비전 히스토리 관리 (최근 2개만 유지)
 
-Cloud Run 리비전 및 Artifact Registry(`cloud-run-source-deploy`) 컨테이너 이미지가 무한정 누적되어 스토리지 비용이 발생하는 것을 방지하기 위해, 각 서비스의 [`deploy_cloudrun.bat`](file:///c:/workspace/work_projects/bda_doc_agent_app/main_agent_service/deploy_cloudrun.bat) 배포 완료 시점에 자동으로 **최신 2개 리비전 및 최신 2개 컨테이너 이미지만 남기고 이전 빌드를 삭제**하도록 구성되어 있습니다.
+각 서비스의 `deploy_cloudrun.bat`은 배포 성공 시 자동으로 **최신 2개 Cloud Run 리비전 및 최신 2개 Artifact Registry 컨테이너 이미지만 유지**하고 이전 빌드를 삭제합니다. 수동 정리 명령은 다음과 같습니다.
 
-수동으로 정리할 때의 명령어는 다음과 같습니다:
 ```powershell
-# 1. Cloud Run 리비전 최근 2개만 남기고 삭제 (예: bda-doc-agent)
-for /f "skip=2 delims=" %r in ('gcloud run revisions list --service=bda-doc-agent --region=asia-northeast3 --project=turing-outrider-509407-d7 --sort-by="~metadata.creationTimestamp" --format="value(metadata.name)"') do gcloud run revisions delete %r --region=asia-northeast3 --project=turing-outrider-509407-d7 --quiet
+$NEW_PROJECT_ID = "your-new-gcp-project-id"
+$SERVICE = "bda-doc-agent"
+$REGION = "asia-northeast3"
 
-# 2. Artifact Registry 이미지 최근 2개만 남기고 삭제
-for /f "skip=2 tokens=1,2" %a in ('gcloud artifacts docker images list asia-northeast3-docker.pkg.dev/turing-outrider-509407-d7/cloud-run-source-deploy/bda-doc-agent --sort-by="~UPDATE_TIME" --format="value(PACKAGE,DIGEST)"') do gcloud artifacts docker images delete "%a@%b" --delete-tags --quiet
+# 1) Cloud Run 리비전 최신 2개만 유지
+gcloud run revisions list --service=$SERVICE --region=$REGION --project=$NEW_PROJECT_ID --sort-by="~metadata.creationTimestamp" --format="value(metadata.name)" | Select-Object -Skip 2 | ForEach-Object {
+  gcloud run revisions delete $_ --region=$REGION --project=$NEW_PROJECT_ID --quiet
+}
+
+# 2) Artifact Registry 이미지 최신 2개만 유지
+$REPO = "${REGION}-docker.pkg.dev/${NEW_PROJECT_ID}/cloud-run-source-deploy/${SERVICE}"
+gcloud artifacts docker images list $REPO --sort-by="~UPDATE_TIME" --format="value(version)" | Select-Object -Skip 2 | ForEach-Object {
+  gcloud artifacts docker images delete "${REPO}@$_" --delete-tags --quiet
+}
 ```
 
 ---
 
-## 🔧 7. 주요 트러블슈팅 가이드
+## 🔧 7. 주요 트러블슈팅 가이드 (실운영 검증 반영)
 
 | 증상 | 원인 | 해결 방법 |
 | :--- | :--- | :--- |
-| Cloud Run 배포 시 `Container import failed` 발생 | Windows 환경에서 `backend/generated_docs/` 내 한글 파일명(`.xlsx`)이 소스 압축에 포함될 때 인코딩 충돌 발생 | `main_agent_service/.gcloudignore` 및 `.dockerignore`에 `backend/generated_docs/`와 `data/`가 포함되어 있는지 확인 |
-| 온보딩 포털에서 질문 시 `403 PERMISSION_DENIED` 발생 | `AQ.`로 시작하는 Vertex AI Express/Agent Platform API 키를 `aistudio` 엔드포인트(`generativelanguage.googleapis.com`)로 호출 | `gemini_client.py`가 `AQ.` 접두사를 자동 감지하여 `aiplatform.googleapis.com`으로 라우팅함. 메인 Agent 화면 우측 상단 `[AI 모델 설정]`에서 `Vertex AI` 선택 후 키 저장 |
-| 온보딩 포털에서 아키텍처 다이어그램 이미지가 깨짐 | Outline의 `/api/attachments.redirect?id=...`는 Outline 인증 토큰이 필요함 | 백엔드 `/api/onboarding/attachment/{id}` 프록시 엔드포인트가 서버의 `OUTLINE_API_KEY`로 이미지를 대신 가져와 반환하므로 `OUTLINE_API_KEY` 유효성 확인 |
-| 신규 프로젝트 이관 후 Firestore 검색 결과가 비어 있음 | 신규 프로젝트에 `slack_embeddings` 컬렉션이 없거나 Cloud Run 서비스 계정에 `roles/datastore.user` 권한 누락 | 5장 Step 2(Firestore Import) 및 Step 3(IAM 권한 바인딩) 수행 후 `/api/health` 응답의 `firestore_project` 확인 |
+| Cloud Run에서 슬랙 검색이 항상 0건이고 로그에 `403 Missing or insufficient permissions` 출력 | Cloud Run 런타임 서비스 계정에 Firestore 읽기 권한 누락 | **Step 3** 실행: 런타임 SA에 `roles/datastore.viewer`(또는 `roles/datastore.user`) 부여 후 1~2분 전파 대기 |
+| `gcloud firestore export/import` 실행 시 `PERMISSION_DENIED` | 기존/신규 프로젝트의 `gcp-sa-firestore` 서비스 에이전트에 GCS 버킷 권한 누락 | **Step 2.2** 실행: 기존 SA에 `roles/storage.objectAdmin`, 신규 SA에 `roles/storage.objectViewer` 부여 |
+| Gemini 4 모델 호출 시 `404 NOT_FOUND` 또는 `403 PERMISSION_DENIED` | Gemini 4(`gemini-4-*`)는 글로벌 엔드포인트(`locations/global`) 전용이며, 런타임 SA에 `roles/aiplatform.user` 필요 | **Step 3**에서 `roles/aiplatform.user` 부여 및 `GOOGLE_CLOUD_PROJECT=NEW_PROJECT_ID` 설정 확인 (브라우저 `localStorage`에 구 프로젝트 ID가 캐시된 경우 UI `[⚙️ AI 연결 설정]`에서 프로젝트 ID를 비우고 저장) |
+| Cloud Run `--source .` 배포 시 `Container import failed` 또는 권한 오류 | 한글 임시 엑셀 파일 포함 또는 Cloud Build/Artifact Registry 권한 누락 | `.gcloudignore`/`.dockerignore`에 `backend/generated_docs/`, `data/` 포함 확인 및 **Step 3**의 `roles/run.builder`, `roles/artifactregistry.writer` 부여 |
+| 온보딩 포털에서 아키텍처 다이어그램 이미지가 깨짐 | Outline `/api/attachments.redirect` 인증 필요 | `main_agent_service`의 `OUTLINE_API_KEY` 유효성 및 `onboarding_service`의 `MAIN_AGENT_URL` 확인 |
+| 질문 의도 분석이 느리거나 `rule_fallback`으로 전환됨 | 의도 분석기에 `gemini-4-*` 등 대형 모델이 지정되거나 5.5초 타임아웃 발생 | `intent_router.py`는 자동으로 고속 경량 모델(`gemini-3.5-flash-lite`)을 사용하므로 Vertex AI `aiplatform.googleapis.com` 활성화 및 `roles/aiplatform.user` 권한 확인 |
