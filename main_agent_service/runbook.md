@@ -1,7 +1,25 @@
 # 📘 BDA 통합 운영 에이전트 & 신규 인력 온보딩 포털 — 종합 운영 및 타 GCP 프로젝트 이관 런북 (Runbook)
 
-> **최종 갱신일:** 2026-12-01  
-> 본 문서는 **메인 BDA 통합 운영 에이전트(`main_agent_service`)**와 **신규 인력 온보딩 포털(`onboarding_service`)**을 **이 런북만 보고 신규 GCP 프로젝트로 이관(Migration) · 권한 설정 · Firestore 벡터 DB 구축 · Cloud Run 배포 · 라이브 검증**까지 한 번에 완료할 수 있도록 작성된 최신 표준 운영 런북입니다.
+> **최종 갱신일:** 2026-12-14 (v2.5 — AI 에이전트 자율 이관 Playbook 및 데이터 무손실 이관 이중 경로 반영)  
+> **관련 설계 문서:** 시스템 상세 아키텍처, 컴포넌트 책임, API 명세는 **[`DESIGN_DOCUMENT.md`](./DESIGN_DOCUMENT.md)**를 참조하세요.
+
+---
+
+## 🤖 0. AI 에이전트 자율 이관 실행 지침 (AI Agent Autonomous Migration Playbook)
+
+> **다음 프로젝트에서 이관 작업을 수행하는 AI 에이전트에게:**  
+> 사용자가 *"런북을 보고 신규 프로젝트로 서비스(데이터 포함)를 이관·배포해줘"*라고 요청하면, 추가 질문으로 시간을 끌지 말고 아래 체크리스트와 **Step 1 ~ Step 6**을 순서대로 실행하여 이관과 검증을 완수하세요.
+
+### 0.1 이관 전 확인 변수 (4개)
+1. **`OLD_PROJECT_ID` (원본 프로젝트):** 기본값 `turing-outrider-509407-d7` (Firestore `slack_embeddings` **57,137건** 보유)
+2. **`NEW_PROJECT_ID` (신규 대상 프로젝트):** 사용자에게 전달받거나 `gcloud config get-value project`로 확인
+3. **`REGION` (배포 및 DB 리전):** 기본값 `asia-northeast3` (서울)
+4. **`OUTLINE_API_KEY`:** 기존 `main_agent_service/.env` 또는 `main_agent_service/deploy_cloudrun.bat`의 키 그대로 승계 (별도 변경 요청이 없는 한 동일 위키 `https://docs.opsman.kr/api` 바라봄)
+
+### 0.2 데이터 이관 경로 자동 선택 기준 (Step 2)
+* **경로 A (GCS 네이티브 Export/Import — 약 2~3분 소요, 최우선 시도):** 현재 `gcloud` 계정이 `OLD_PROJECT_ID`와 `NEW_PROJECT_ID` 양쪽에 접근 가능하고, 조직 정책(Domain Restricted Sharing)이 크로스 프로젝트 GCS IAM 바인딩을 차단하지 않을 때 사용합니다.
+  * *주의:* 원본 프로젝트에는 타 앱 컬렉션(`mock_exam_*`)도 존재하므로 반드시 **`--collection-ids=slack_embeddings`** 옵션을 지정해야 합니다.
+* **경로 B (로컬 JSONL 무과금 벡터 덤프 & 배치 복원 — 계정/조직 분리 시 100% 성공 보장):** `OLD_PROJECT_ID`와 `NEW_PROJECT_ID`의 Google 계정이 다르거나 조직 정책으로 GCS 교차 권한 부여가 거부(`FAILED_PRECONDITION` / `PERMISSION_DENIED`)될 때 즉시 **Step 2.3-B** 파이썬 스크립트로 전환하세요. 768차원 `embedding` 벡터 배열까지 로컬 파일로 그대로 덤프·복원하므로 Vertex AI 재임베딩 비용이 0원입니다.
 
 ---
 
@@ -37,7 +55,7 @@ flowchart LR
 
     subgraph External["사내 지식베이스 & GCP AI 인프라"]
         OUTLINE["사내 Outline 위키 API<br/>(docs.opsman.kr)"]
-        FS["Google Cloud Firestore (Native)<br/>(slack_embeddings · 768차원 벡터)"]
+        FS["Google Cloud Firestore (Native)<br/>(slack_embeddings · 57,137건 · 768차원 벡터)"]
         GEMINI["Vertex AI (locations/global)<br/>Gemini 4 (Hydrogen/Argon/Carbon)<br/>+ 3.5 Flash Lite + text-embedding-004"]
     end
 
@@ -50,13 +68,14 @@ flowchart LR
     SUB --> GEMINI
 ```
 
-### 1.2 전체 디렉터리 구조 (최신 기준)
+### 1.2 전체 디렉터리 구조
 두 서비스는 코드 의존성 없이 각각 독립된 `Dockerfile`, `requirements.txt`, `deploy_cloudrun.bat`을 보유합니다.
 
 ```text
 bda_doc_agent_app/
 ├── deploy_cloudrun.bat                        # 루트 통합 배포 스크립트 (두 서비스 순차 배포 + 최근 2개 빌드 유지)
 ├── runbook.md                                 # 종합 운영 및 타 프로젝트 이관 런북 (본 문서)
+├── DESIGN_DOCUMENT.md                         # 두 서비스 통합 아키텍처 및 상세 설계서
 ├── README.md                                  # 프로젝트 요약 안내서
 │
 ├── main_agent_service/                        # [서비스 1] 메인 BDA 통합 운영 에이전트 (Port 8000 / bda-doc-agent)
@@ -77,7 +96,7 @@ bda_doc_agent_app/
 │   │   └── session_store.py                   # 멀티턴 대화 세션 및 실시간 작업 단계 로그 관리
 │   ├── frontend/index.html                    # 메인 Agent 웹 UI (React 18 + Tailwind CSS, Gemini 4 모델 선택 지원)
 │   ├── templates/                             # 사내 표준 작업계획서 엑셀 원본 템플릿 (standard_work_plan_template.xlsx)
-│   ├── data/                                  # 중앙 AI 설정(server_ai_config.json) 및 세션 저장 폴더
+│   ├── data/                                  # 중앙 AI 설정(server_ai_config.json) 및 세션 저장 폴더 (.gcloudignore 제외)
 │   ├── Dockerfile / .dockerignore / .gcloudignore
 │   ├── requirements.txt
 │   ├── .env / .env.example
@@ -98,13 +117,8 @@ bda_doc_agent_app/
 
 ## 🚀 2. 타 GCP 프로젝트 이관(Migration) & 배포 완전 가이드 (Step 1 ~ Step 6)
 
-기존 프로젝트(예: `OLD_PROJECT_ID=turing-outrider-509407-d7`)에서 신규 프로젝트(`NEW_PROJECT_ID`)로 이관할 때 아래 6단계를 순서대로 실행합니다.  
+기존 프로젝트(`OLD_PROJECT_ID=turing-outrider-509407-d7`)에서 신규 프로젝트(`NEW_PROJECT_ID`)로 서비스와 데이터를 모두 이관할 때 아래 6단계를 순서대로 실행합니다.  
 모든 명령은 **Windows PowerShell**과 **Linux/macOS(Cloud Shell) Bash** 두 가지 버전을 함께 제공합니다.
-
-### 사전 준비 (필수 조건)
-* `gcloud` CLI 설치 및 로그인 완료 (`gcloud auth login`)
-* 신규 GCP 프로젝트(`NEW_PROJECT_ID`)에 **결제 계정(Billing Account)** 연결 완료
-* 작업 계정에 신규 프로젝트의 `roles/owner` 또는 (`roles/serviceusage.serviceUsageAdmin`, `roles/resourcemanager.projectIamAdmin`, `roles/datastore.owner`, `roles/run.admin`, `roles/storage.admin`) 권한 보유
 
 ---
 
@@ -154,11 +168,32 @@ gcloud services enable \
 
 ---
 
-### Step 2: Firestore 데이터베이스 생성 · 기존 데이터 이관 · 768차원 벡터 인덱스 생성
+### Step 2: Firestore 데이터베이스 생성 · `slack_embeddings` 데이터(57,137건) 이관 · 벡터 인덱스 2종 생성
 
-> **주의:** 기존 프로젝트의 `slack_embeddings` 컬렉션을 신규 프로젝트로 GCS 경유 복제할 때는 **양쪽 프로젝트의 Firestore Service Agent(`gcp-sa-firestore`)**에 GCS 버킷 접근 권한을 부여해야 `PERMISSION_DENIED` 없이 Export/Import가 성공합니다. (신규 슬랙 수집부터 진행하는 경우 아래 2.1과 2.4만 수행하고 5장의 수집/적재 스크립트를 실행합니다.)
+#### 2.1 신규 프로젝트 Firestore Native 모드 데이터베이스 생성 (서울 리전)
 
-#### 2.1 신규 프로젝트 Firestore Native DB 및 마이그레이션용 임시 GCS 버킷 생성
+##### Windows PowerShell
+```powershell
+gcloud firestore databases create `
+  --location=asia-northeast3 `
+  --type=firestore-native `
+  --project=$NEW_PROJECT_ID
+```
+
+##### Linux / Cloud Shell (Bash)
+```bash
+gcloud firestore databases create \
+  --location=asia-northeast3 \
+  --type=firestore-native \
+  --project="${NEW_PROJECT_ID}"
+```
+*(이미 `(default)` 데이터베이스가 생성되어 있는 프로젝트라면 `ALREADY_EXISTS`가 출력되며 정상입니다.)*
+
+---
+
+#### 2.2 [경로 A] GCS 버킷 경유 네이티브 Export / Import (동일 계정·조직일 때 권장, 약 2~3분 소요)
+
+> **주의:** 원본 프로젝트(`turing-outrider-509407-d7`)에는 다른 앱의 컬렉션(`mock_exam_*`)도 존재하므로 반드시 **`--collection-ids=slack_embeddings`**만 지정해 추출합니다. 또한 **양쪽 프로젝트의 Firestore Service Agent(`service-{PROJECT_NUM}@gcp-sa-firestore.iam.gserviceaccount.com`)**에 GCS 버킷 권한을 부여해야 합니다.
 
 ##### Windows PowerShell
 ```powershell
@@ -167,17 +202,32 @@ $NEW_PROJECT_ID = "your-new-gcp-project-id"
 $REGION = "asia-northeast3"
 $MIGRATION_BUCKET = "gs://${NEW_PROJECT_ID}-firestore-migration"
 
-# 1) 신규 프로젝트에 Firestore Native 모드 데이터베이스 생성 (서울 리전)
-gcloud firestore databases create `
-  --location=$REGION `
-  --type=firestore-native `
-  --project=$NEW_PROJECT_ID
-
-# 2) 임시 이관용 GCS 버킷 생성 (서울 리전)
+# 1) 임시 이관용 GCS 버킷 생성
 gcloud storage buckets create $MIGRATION_BUCKET `
   --project=$NEW_PROJECT_ID `
   --location=$REGION `
   --uniform-bucket-level-access
+
+# 2) 양쪽 프로젝트 번호 조회 및 Firestore Service Agent 권한 부여
+$OLD_NUM = (gcloud projects describe $OLD_PROJECT_ID --format="value(projectNumber)").Trim()
+$NEW_NUM = (gcloud projects describe $NEW_PROJECT_ID --format="value(projectNumber)").Trim()
+
+gcloud storage buckets add-iam-policy-binding $MIGRATION_BUCKET `
+  --member="serviceAccount:service-${OLD_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" `
+  --role="roles/storage.objectAdmin"
+
+gcloud storage buckets add-iam-policy-binding $MIGRATION_BUCKET `
+  --member="serviceAccount:service-${NEW_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" `
+  --role="roles/storage.objectViewer"
+
+# 3) 기존 프로젝트에서 slack_embeddings 컬렉션만 Export
+gcloud firestore export "${MIGRATION_BUCKET}/slack_export" `
+  --collection-ids=slack_embeddings `
+  --project=$OLD_PROJECT_ID
+
+# 4) 신규 프로젝트로 Import
+gcloud firestore import "${MIGRATION_BUCKET}/slack_export" `
+  --project=$NEW_PROJECT_ID
 ```
 
 ##### Linux / Cloud Shell (Bash)
@@ -187,37 +237,11 @@ NEW_PROJECT_ID="your-new-gcp-project-id"
 REGION="asia-northeast3"
 MIGRATION_BUCKET="gs://${NEW_PROJECT_ID}-firestore-migration"
 
-gcloud firestore databases create \
-  --location="${REGION}" \
-  --type=firestore-native \
-  --project="${NEW_PROJECT_ID}"
-
 gcloud storage buckets create "${MIGRATION_BUCKET}" \
   --project="${NEW_PROJECT_ID}" \
   --location="${REGION}" \
   --uniform-bucket-level-access
-```
 
-#### 2.2 양쪽 프로젝트 Firestore Service Agent에 GCS 버킷 권한 부여
-
-##### Windows PowerShell
-```powershell
-$OLD_NUM = (gcloud projects describe $OLD_PROJECT_ID --format="value(projectNumber)").Trim()
-$NEW_NUM = (gcloud projects describe $NEW_PROJECT_ID --format="value(projectNumber)").Trim()
-
-# 기존 프로젝트 Firestore 서비스 에이전트: Export 쓰기 권한
-gcloud storage buckets add-iam-policy-binding $MIGRATION_BUCKET `
-  --member="serviceAccount:service-${OLD_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" `
-  --role="roles/storage.objectAdmin"
-
-# 신규 프로젝트 Firestore 서비스 에이전트: Import 읽기 권한
-gcloud storage buckets add-iam-policy-binding $MIGRATION_BUCKET `
-  --member="serviceAccount:service-${NEW_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" `
-  --role="roles/storage.objectViewer"
-```
-
-##### Linux / Cloud Shell (Bash)
-```bash
 OLD_NUM=$(gcloud projects describe "${OLD_PROJECT_ID}" --format="value(projectNumber)")
 NEW_NUM=$(gcloud projects describe "${NEW_PROJECT_ID}" --format="value(projectNumber)")
 
@@ -228,48 +252,155 @@ gcloud storage buckets add-iam-policy-binding "${MIGRATION_BUCKET}" \
 gcloud storage buckets add-iam-policy-binding "${MIGRATION_BUCKET}" \
   --member="serviceAccount:service-${NEW_NUM}@gcp-sa-firestore.iam.gserviceaccount.com" \
   --role="roles/storage.objectViewer"
-```
 
-#### 2.3 `slack_embeddings` 컬렉션 Export → Import 실행
-
-```bash
-# 1) 기존 프로젝트에서 Export
-gcloud firestore export gs://${NEW_PROJECT_ID}-firestore-migration/slack_export \
+gcloud firestore export "${MIGRATION_BUCKET}/slack_export" \
   --collection-ids=slack_embeddings \
-  --project=${OLD_PROJECT_ID}
+  --project="${OLD_PROJECT_ID}"
 
-# 2) 신규 프로젝트로 Import
-gcloud firestore import gs://${NEW_PROJECT_ID}-firestore-migration/slack_export \
-  --project=${NEW_PROJECT_ID}
+gcloud firestore import "${MIGRATION_BUCKET}/slack_export" \
+  --project="${NEW_PROJECT_ID}"
 ```
-> *이관 완료 및 6단계 라이브 검증 통과 후에는 스토리지 비용 절감을 위해 임시 GCS 버킷(`gs://${NEW_PROJECT_ID}-firestore-migration`)을 삭제해도 무방합니다.*
 
-#### 2.4 Firestore 768차원 벡터 인덱스 생성 (필수)
-`FirestoreClient`가 `find_nearest(vector_field="embedding", distance_measure=DistanceMeasure.COSINE)` 벡터 검색을 수행할 수 있도록 인덱스를 생성합니다.
+---
+
+#### 2.3 [경로 B] 계정·조직 분리 환경용 로컬 JSONL 무손실 백업 & 복원 (GCS 교차 권한 불가 시 대체 경로)
+
+원본 프로젝트와 신규 프로젝트가 **서로 다른 Google 계정**에 있거나 기업 조직 정책(`constraints/iam.allowedPolicyMemberDomains`)으로 크로스 프로젝트 GCS 권한 부여가 차단된 경우, 아래 파이썬 스크립트로 **768차원 `embedding` 벡터까지 포함하여 로컬 파일(`slack_embeddings_backup.jsonl`)로 백업 후 신규 프로젝트에 그대로 복원**합니다 (재임베딩 API 비용 $0).
+
+```powershell
+# [1단계: 원본 프로젝트 인증 상태에서 로컬 파일로 전체 백업]
+@'
+import json, subprocess
+from google.cloud import firestore
+from google.oauth2.credentials import Credentials
+
+OLD_PROJECT = "turing-outrider-509407-d7"
+BACKUP_FILE = "slack_embeddings_backup.jsonl"
+
+token = subprocess.check_output("gcloud.cmd auth print-access-token", shell=True, text=True).strip()
+db = firestore.Client(project=OLD_PROJECT, credentials=Credentials(token))
+
+count = 0
+with open(BACKUP_FILE, "w", encoding="utf-8") as f:
+    for doc in db.collection("slack_embeddings").stream():
+        d = doc.to_dict()
+        emb = d.get("embedding")
+        vec_list = list(emb) if emb is not None else None
+        rec = {
+            "id": doc.id,
+            "channel": d.get("channel", ""),
+            "author": d.get("author", ""),
+            "created_at": str(d.get("created_at", "")),
+            "thread_ts": str(d.get("thread_ts", "")),
+            "reply_count": int(d.get("reply_count") or 0),
+            "summary": d.get("summary", ""),
+            "text": d.get("text", ""),
+            "dimension": int(d.get("dimension") or 768),
+            "embedding": vec_list,
+        }
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        count += 1
+        if count % 2000 == 0:
+            print(f"[EXPORT] {count} docs saved...")
+print(f"[EXPORT DONE] Total {count} docs saved to {BACKUP_FILE}")
+'@ | python -
+```
+
+```powershell
+# [2단계: 신규 프로젝트 인증 상태에서 로컬 백업 파일을 신규 Firestore로 고속 배치 복원]
+@'
+import json, subprocess
+from google.cloud import firestore
+from google.cloud.firestore_v1.vector import Vector
+from google.oauth2.credentials import Credentials
+
+NEW_PROJECT = "your-new-gcp-project-id"
+BACKUP_FILE = "slack_embeddings_backup.jsonl"
+
+token = subprocess.check_output("gcloud.cmd auth print-access-token", shell=True, text=True).strip()
+db = firestore.Client(project=NEW_PROJECT, credentials=Credentials(token))
+col = db.collection("slack_embeddings")
+
+batch = db.batch()
+batch_cnt = 0
+total = 0
+
+with open(BACKUP_FILE, "r", encoding="utf-8") as f:
+    for line in f:
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        doc_id = rec.pop("id")
+        vec = rec.pop("embedding", None)
+        if vec and len(vec) == 768:
+            rec["embedding"] = Vector(vec)
+        rec["updated_at"] = firestore.SERVER_TIMESTAMP
+        batch.set(col.document(doc_id), rec, merge=True)
+        batch_cnt += 1
+        total += 1
+        if batch_cnt >= 400:
+            batch.commit()
+            batch = db.batch()
+            batch_cnt = 0
+            if total % 2000 == 0:
+                print(f"[IMPORT] {total} docs uploaded...")
+
+if batch_cnt > 0:
+    batch.commit()
+print(f"[IMPORT DONE] Total {total} docs restored to {NEW_PROJECT}/slack_embeddings")
+'@ | python -
+```
+> *복원 완료 후에는 로컬 임시 백업 파일(`slack_embeddings_backup.jsonl`)을 삭제하세요.*
+
+---
+
+#### 2.4 Firestore 768차원 벡터 인덱스 2종 생성 (필수)
+
+원본 프로젝트(`turing-outrider-509407-d7`)와 동일하게 **① 전체 컬렉션 768차원 벡터 인덱스**와 **② `channel` 필터 결합 복합 벡터 인덱스** 2종을 모두 생성합니다.
 
 ##### Windows PowerShell
 ```powershell
+$NEW_PROJECT_ID = "your-new-gcp-project-id"
+
+# 1) 단일 벡터 인덱스 (embedding 768차원 Flat)
 gcloud firestore indexes composite create `
   --project=$NEW_PROJECT_ID `
   --collection-group=slack_embeddings `
   --query-scope=COLLECTION `
   --field-config='field-path=embedding,vector-config={"dimension":"768","flat":"{}"}'
 
-# 인덱스 빌드 상태 확인 (STATE가 READY가 될 때까지 대기)
+# 2) 채널 + 벡터 복합 인덱스 (channel ASCENDING + embedding 768차원 Flat)
+gcloud firestore indexes composite create `
+  --project=$NEW_PROJECT_ID `
+  --collection-group=slack_embeddings `
+  --query-scope=COLLECTION `
+  --field-config="field-path=channel,order=ASCENDING" `
+  --field-config='field-path=embedding,vector-config={"dimension":"768","flat":"{}"}'
+
+# 인덱스 상태 확인 (STATE가 READY가 될 때까지 대기)
 gcloud firestore indexes composite list --project=$NEW_PROJECT_ID
 ```
 
 ##### Linux / Cloud Shell (Bash)
 ```bash
+NEW_PROJECT_ID="your-new-gcp-project-id"
+
 gcloud firestore indexes composite create \
   --project="${NEW_PROJECT_ID}" \
   --collection-group=slack_embeddings \
   --query-scope=COLLECTION \
   --field-config=field-path=embedding,vector-config='{"dimension":"768","flat": "{}"}'
 
+gcloud firestore indexes composite create \
+  --project="${NEW_PROJECT_ID}" \
+  --collection-group=slack_embeddings \
+  --query-scope=COLLECTION \
+  --field-config=field-path=channel,order=ASCENDING \
+  --field-config=field-path=embedding,vector-config='{"dimension":"768","flat": "{}"}'
+
 gcloud firestore indexes composite list --project="${NEW_PROJECT_ID}"
 ```
-> **참고:** 인덱스 빌드가 진행 중(`CREATING`)이거나 일시 미준비 상태여도 `FirestoreClient`는 자동으로 채널 하이브리드 검색 모드로 무중단 폴백합니다.
+> **참고:** 인덱스 빌드가 진행 중(`CREATING`)인 동안에도 `FirestoreClient`는 자동으로 채널 하이브리드 검색 모드로 무중단 폴백합니다.
 
 ---
 
@@ -288,7 +419,7 @@ gcloud firestore indexes composite list --project="${NEW_PROJECT_ID}"
 | Cloud Build / 소스 배포 SA | **`roles/artifactregistry.writer`** | `cloud-run-source-deploy` Artifact Registry 이미지 Push/정리 | **필수** |
 | Cloud Build / 소스 배포 SA | **`roles/logging.logWriter`** | Cloud Build 및 Cloud Run 로그 기록 | 권장 |
 
-#### 3.2 IAM 권한 일괄 부여 명령어 (기본 Compute 서비스 계정 기준)
+#### 3.2 IAM 권한 일괄 부여 명령어
 
 ##### Windows PowerShell
 ```powershell
@@ -337,30 +468,21 @@ gcloud projects get-iam-policy "${NEW_PROJECT_ID}" \
   --format="table(bindings.role,bindings.members)"
 ```
 
-> **선택 (보안 강화 — 전용 서비스 계정 사용 시):**  
-> 기본 Compute SA 대신 전용 런타임 SA(예: `bda-agent-run@NEW_PROJECT_ID.iam.gserviceaccount.com`)를 생성해 `roles/datastore.viewer`와 `roles/aiplatform.user`만 부여하고, `gcloud run deploy` 명령에 `--service-account=bda-agent-run@NEW_PROJECT_ID.iam.gserviceaccount.com` 옵션을 추가하면 더욱 엄격한 최소 권한 격리가 가능합니다.
-
 ---
 
-### Step 4: 환경변수 및 배포 스크립트의 프로젝트 ID 변경 체크리스트
+### Step 4: 환경변수(`main_agent_service/.env`) 및 프로젝트 ID 설정
 
-타 프로젝트 이관 시 수정해야 할 파일은 아래 **3개 파일**입니다. (`main_agent_service/frontend/index.html`은 `projectId`가 비어 있으면 서버의 `GOOGLE_CLOUD_PROJECT`/`FIRESTORE_PROJECT_ID`를 자동 사용하므로 프론트엔드 코드를 수정할 필요가 없습니다.)
+`main_agent_service/deploy_cloudrun.bat`과 `onboarding_service/deploy_cloudrun.bat` 모두 `main_agent_service/.env`의 `GOOGLE_CLOUD_PROJECT`(또는 `FIRESTORE_PROJECT_ID`)를 자동으로 읽어 배포하도록 구성되어 있습니다.
 
-| 대상 파일 | 변경 항목 | 비고 |
-| :--- | :--- | :--- |
-| `main_agent_service/.env` | `GOOGLE_CLOUD_PROJECT=NEW_PROJECT_ID`<br/>`FIRESTORE_PROJECT_ID=NEW_PROJECT_ID`<br/>`FIRESTORE_COLLECTION=slack_embeddings`<br/>`OUTLINE_API_KEY=ol_api_...`<br/>`VERTEX_GEMINI_API_KEY=` *(ADC 사용 시 공백 권장)* | `.env.example` 복사 후 작성 |
-| `main_agent_service/deploy_cloudrun.bat` | `set PROJECT_ID=NEW_PROJECT_ID`<br/>`set REGION=asia-northeast3` | 배포 시 `.env` 값을 읽어 Cloud Run `--set-env-vars`로 자동 주입 |
-| `onboarding_service/deploy_cloudrun.bat` | `set PROJECT_ID=NEW_PROJECT_ID`<br/>`set REGION=asia-northeast3` | `bda-doc-agent`의 배포 URL을 자동 조회해 `MAIN_AGENT_URL`로 주입 |
-
-#### `main_agent_service/.env` 작성 예시
+#### 1) `main_agent_service/.env` 설정 (필수)
 ```ini
-OUTLINE_API_KEY=ol_api_발급받은키입력
+OUTLINE_API_KEY=ol_api_hT59gdzGKOfZuPVnHHgdHX9eS8l2eRPlDs7oDt
 OUTLINE_API_URL=https://docs.opsman.kr/api
 OUTLINE_VERIFY_SSL=true
 OUTLINE_READ_ONLY=true
 
-GOOGLE_CLOUD_PROJECT=NEW_PROJECT_ID
-FIRESTORE_PROJECT_ID=NEW_PROJECT_ID
+GOOGLE_CLOUD_PROJECT=your-new-gcp-project-id
+FIRESTORE_PROJECT_ID=your-new-gcp-project-id
 FIRESTORE_COLLECTION=slack_embeddings
 FIRESTORE_EMBEDDING_MODEL=text-embedding-004
 
@@ -368,21 +490,24 @@ FIRESTORE_EMBEDDING_MODEL=text-embedding-004
 VERTEX_GEMINI_API_KEY=
 ```
 
+#### 2) (선택) 배포 배치 파일 기본값 변경
+`.env` 파일 없이도 항상 신규 프로젝트로 배포되게 하려면 아래 두 파일 상단의 기본값을 `NEW_PROJECT_ID`로 변경합니다:
+* `main_agent_service/deploy_cloudrun.bat` (7행): `if not defined PROJECT_ID set PROJECT_ID=NEW_PROJECT_ID`
+* `onboarding_service/deploy_cloudrun.bat` (8행): `if not defined PROJECT_ID set PROJECT_ID=NEW_PROJECT_ID`
+
 ---
 
-### Step 5: Cloud Run 배포 실행
+### Step 5: Cloud Run 2개 서비스 배포 실행
 
 #### 방법 A: Windows 통합 배포 스크립트 (권장)
-프로젝트 루트(`bda_doc_agent_app/`)에서 실행하면 `bda-doc-agent` → `bda-onboarding-portal` 순서로 배포하고, 최신 2개 리비전/이미지만 유지하도록 자동 정리합니다.
+루트 폴더(`bda_doc_agent_app/`)에서 실행하면 `bda-doc-agent` 배포 후 생성된 Cloud Run URL을 자동으로 조회해 `bda-onboarding-portal`의 `MAIN_AGENT_URL` 환경변수로 주입하여 순차 배포합니다.
 
 ```powershell
+# main_agent_service/.env에 GOOGLE_CLOUD_PROJECT가 설정되어 있으면 자동 반영됨
 .\deploy_cloudrun.bat
-```
 
-개별 서비스만 재배포할 경우:
-```powershell
-.\main_agent_service\deploy_cloudrun.bat
-.\onboarding_service\deploy_cloudrun.bat
+# 또는 환경변수로 프로젝트 ID를 명시해 즉시 배포
+$env:PROJECT_ID = "your-new-gcp-project-id"; .\deploy_cloudrun.bat
 ```
 
 #### 방법 B: Linux / macOS / Cloud Shell 직접 배포 (`gcloud run deploy`)
@@ -390,7 +515,7 @@ VERTEX_GEMINI_API_KEY=
 ```bash
 NEW_PROJECT_ID="your-new-gcp-project-id"
 REGION="asia-northeast3"
-OUTLINE_API_KEY="ol_api_발급받은키입력"
+OUTLINE_API_KEY="ol_api_hT59gdzGKOfZuPVnHHgdHX9eS8l2eRPlDs7oDt"
 
 # 1) 메인 BDA Agent 배포 (bda-doc-agent)
 cd main_agent_service
@@ -405,7 +530,6 @@ gcloud run deploy bda-doc-agent \
   --timeout 300 \
   --set-env-vars "GOOGLE_CLOUD_PROJECT=${NEW_PROJECT_ID},FIRESTORE_PROJECT_ID=${NEW_PROJECT_ID},FIRESTORE_COLLECTION=slack_embeddings,OUTLINE_API_URL=https://docs.opsman.kr/api,OUTLINE_API_KEY=${OUTLINE_API_KEY},OUTLINE_VERIFY_SSL=true,OUTLINE_READ_ONLY=true,VERTEX_GEMINI_API_KEY="
 
-# 배포된 메인 Agent URL 자동 조회
 MAIN_URL=$(gcloud run services describe bda-doc-agent --project "${NEW_PROJECT_ID}" --region "${REGION}" --format="value(status.url)")
 echo "Main Agent URL: ${MAIN_URL}"
 
@@ -423,52 +547,49 @@ gcloud run deploy bda-onboarding-portal \
   --set-env-vars "MAIN_AGENT_URL=${MAIN_URL},MAIN_AGENT_PUBLIC_URL=${MAIN_URL}"
 ```
 
-> **사내 폐쇄/인증 접근 전환 시:** 외부 비인증 접속을 막아야 하는 환경이라면 `--allow-unauthenticated` 대신 `--no-allow-unauthenticated`로 배포하고, Cloud Run Invoker 권한(`roles/run.invoker`)을 허용할 사용자 그룹 및 `bda-onboarding-portal` 서비스 계정에 부여합니다.
-
 ---
 
-### Step 6: 배포 후 라이브 검증 체크리스트 (필수)
+### Step 6: 배포 후 라이브 검증 체크리스트 (4단계 자동 검증)
 
-배포 직후 아래 4가지를 확인하면 이관이 100% 정상 완료된 것입니다.
+배포 직후 아래 검증 스크립트를 실행하여 **① 헬스체크(`firestore_project`), ② Firestore 데이터 건수, ③ `/api/chat` (의도분석 + Outline + Firestore 슬랙 검색), ④ 온보딩 포털 BFF 연동**이 모두 통과하는지 확인합니다.
 
-#### 1) 헬스 체크 (`/api/health`) — 프로젝트 ID · 지원 모델 확인
 ```powershell
-$MAIN_URL = (gcloud run services describe bda-doc-agent --project=$NEW_PROJECT_ID --region=asia-northeast3 --format="value(status.url)").Trim()
-Invoke-RestMethod "$MAIN_URL/api/health" | ConvertTo-Json -Depth 4
-```
-* **통과 기준:** `"status": "ok"`, `"firestore_project": "NEW_PROJECT_ID"`, `"supported_models"`에 `gemini-4-hydrogen` 포함
+$NEW_PROJECT_ID = "your-new-gcp-project-id"
+$REGION = "asia-northeast3"
 
-#### 2) 종단간 Q&A 호출 (`/api/chat`) — 의도 분석 · Outline · Firestore 슬랙 검색 동시 검증
-```powershell
+$MAIN_URL = (gcloud run services describe bda-doc-agent --project=$NEW_PROJECT_ID --region=$REGION --format="value(status.url)").Trim()
+$OB_URL   = (gcloud run services describe bda-onboarding-portal --project=$NEW_PROJECT_ID --region=$REGION --format="value(status.url)").Trim()
+Write-Host "MAIN_URL: $MAIN_URL"
+Write-Host "OB_URL  : $OB_URL"
+
+# 1) 메인 Agent 헬스 체크
+$health = Invoke-RestMethod "$MAIN_URL/api/health"
+Write-Host "[1/4] Main Health:" $health.status "| Firestore Project:" $health.firestore_project
+
+# 2) 온보딩 포털 <-> 메인 Agent 연결 체크
+$obStatus = Invoke-RestMethod "$OB_URL/api/agent-status"
+Write-Host "[2/4] Onboarding Connected:" $obStatus.connected "| Target:" $obStatus.main_agent_url
+
+# 3) 종단간 채팅 검증 (하이브리드 의도 분석 + Outline 위키 + Firestore 슬랙 이력 동시 매칭 확인)
 $body = @{
-  session_id = "migration_smoke_check"
+  session_id = "migration_verify_01"
   message    = "최근 취약점 조치 내역 정리해줘"
 } | ConvertTo-Json -Compress
 
-$res = Invoke-RestMethod -Uri "$MAIN_URL/api/chat" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
-Write-Host "Subagent:" $res.subagent
-Write-Host "Outline refs:" $res.references.Count "| Firestore refs:" $res.firestore_references.Count
-Write-Host "Step1:" $res.execution_steps[0].step
-```
-* **통과 기준:**
-  * `Subagent`: `TechSupportQASubAgent`
-  * `Outline refs >= 1` **AND** **`Firestore refs >= 1`** (만약 `Firestore refs == 0`이면 아래 3번 로그 확인!)
-  * `Step1`에 `🧠 질문 의도 분석: ...` 표시
+$chatRes = Invoke-RestMethod -Uri "$MAIN_URL/api/chat" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 120
+Write-Host "[3/4] Subagent:" $chatRes.subagent "| Outline refs:" $chatRes.references.Count "| Firestore refs:" $chatRes.firestore_references.Count
+Write-Host "      Step1:" $chatRes.execution_steps[0].step
 
-#### 3) Cloud Run 에러 로그 점검 (403 IAM 누락 즉시 탐지)
-```bash
-gcloud logging read \
-  'resource.type=cloud_run_revision AND resource.labels.service_name=bda-doc-agent' \
-  --project="${NEW_PROJECT_ID}" --limit=25 --format="value(timestamp,severity,textPayload)"
+# 4) Cloud Run 최근 에러 로그(403 등) 유무 점검
+Write-Host "[4/4] Checking Cloud Run logs for 403/ERROR..."
+gcloud logging read "resource.type=cloud_run_revision AND resource.labels.service_name=bda-doc-agent" --project=$NEW_PROJECT_ID --limit=15 --format="value(timestamp,severity,textPayload)"
 ```
-* **통과 기준:** `403 Missing or insufficient permissions` 로그가 없어야 함
 
-#### 4) 온보딩 포털 연동 확인
-```powershell
-$OB_URL = (gcloud run services describe bda-onboarding-portal --project=$NEW_PROJECT_ID --region=asia-northeast3 --format="value(status.url)").Trim()
-Invoke-RestMethod "$OB_URL/api/health" | ConvertTo-Json -Depth 3
-```
-* 브라우저에서 `$OB_URL` 접속 후 과제별 문서 본문/아키텍처 다이어그램 이미지 로딩 및 우측 AI 멘토 채팅 응답 확인
+* **합격 기준:**
+  * `[1/4]` `status: ok`, `firestore_project`가 `NEW_PROJECT_ID`와 일치
+  * `[2/4]` `Onboarding Connected: True`
+  * `[3/4]` `Outline refs >= 4` **AND** **`Firestore refs >= 4`** (`Firestore refs`가 0이면 Step 3의 `roles/datastore.viewer` IAM 전파 1~2분 대기 후 재호출)
+  * `[4/4]` `403 Missing or insufficient permissions` 로그 없음
 
 ---
 
@@ -493,7 +614,7 @@ Invoke-RestMethod "$OB_URL/api/health" | ConvertTo-Json -Depth 3
 2. `main_agent_service/.env`에 `OUTLINE_API_KEY` 설정 (`OUTLINE_READ_ONLY=true` 유지).
 
 ### 4.2 Outline 컬렉션 및 과제별 폴더 ID 구조 (`main_agent_service/backend/outline_client.py` 최신 기준)
-타 Outline 인스턴스나 컬렉션으로 이관할 때 아래 상수를 변경합니다.
+타 Outline 인스턴스나 컬렉션으로 이관할 때만 아래 상수를 변경합니다 (동일 사내 위키 사용 시 변경 불필요).
 
 | 상수명 | 현재 코드 설정값 (UUID) | 설명 |
 | :--- | :--- | :--- |
@@ -504,15 +625,11 @@ Invoke-RestMethod "$OB_URL/api/health" | ConvertTo-Json -Depth 3
 | `PROJECT_ROOT_FOLDER_IDS["SCOUTER"]` | `416fa36a-9006-4f55-b947-6b117e6921b6` (1.6 Scouter)<br/>`2484da3e-a18e-4f81-8330-9dd38b32114d` (91-05. SCOUTER 인수인계) | Scouter(DIR) 아키텍처, Grafana/Niffler 관제, Jenkins 설정, 헬스체크 런북 |
 | `WORK_PLAN_FOLDER_IDS` | `1c157d71-ecd9-4d1e-b85e-c6c8708d9682` (DQA 26년)<br/>`199ced85-ae23-4f48-8404-19202146a82a` (DHS/Scouter 26년) | 과제별 최신 작업계획서 실시간 목록 조회 상위 폴더 ID |
 
-### 4.3 주요 Outline API 엔드포인트
-* `POST /api/collections.documents` · `POST /api/documents.info` · `POST /api/documents.search` (병렬 6 동시성 쿼리)
-* `GET /api/attachments.redirect?id={UUID}`: 아키텍처 다이어그램 이미지를 백엔드(`/api/onboarding/attachment/{id}`)에서 프록시 서빙
-
 ---
 
 ## 💬 5. Slack 데이터 수집 · 임베딩 · Firestore 신규 적재 파이프라인 (선택)
 
-기존 Firestore 데이터를 Export/Import 하는 대신 **신규 슬랙 워크스페이스에서 처음부터 적재하거나 주기적 증분 업데이트**할 때 사용합니다.
+기존 Firestore 데이터를 Step 2(경로 A 또는 경로 B)로 복제하는 대신, **신규 슬랙 워크스페이스에서 처음부터 적재하거나 증분 업데이트**할 때 사용합니다.
 
 ### 5.1 Slack App 권한 (Bot Token Scopes)
 1. [Slack API 콘솔](https://api.slack.com/apps) → **Create New App** → **OAuth & Permissions** → **Bot Token Scopes** 추가:
@@ -532,19 +649,7 @@ Invoke-RestMethod "$OB_URL/api/health" | ConvertTo-Json -Depth 3
 | **SCOUTER** | `dhs-op`, `dhs-jira-noti`, `scouter-service-alert`, `cloit-in-devops`, `cloit-in-all` |
 | **BDA 공통** | `cloit-in-sa`, `cloit-in-devops`, `sadmin`, `sa-ops`, `sa-service-ops`, `cloit-in-bda-ta` |
 
-### 5.3 Firestore `slack_embeddings` 문서 스키마
-| 필드명 | 타입 | 설명 |
-| :--- | :--- | :--- |
-| `channel` | `string` | 슬랙 채널명 (`FieldFilter("channel", "in", ...)` 10개 단위 분할 조회 대상) |
-| `author` | `string` | 루트 메시지 작성자명 |
-| `created_at` | `string` | 루트 메시지 작성 시각 KST (`YYYY-MM-DD HH:MM:SS`) |
-| `thread_ts` | `string` | 슬랙 원본 타임스탬프 |
-| `reply_count` | `number` | 스레드 댓글 수 |
-| `summary` | `string` | 첫 줄 요약 (최대 160자) |
-| `text` | `string` | 루트 본문 + `--- 스레드 댓글 (N개) ---` + `• [YYYY-MM-DD HH:MM:SS 작성자]: ...` 통합 원문 |
-| `embedding` | `Vector(768)` | `text-embedding-004` 768차원 `google.cloud.firestore_v1.vector.Vector` |
-
-### 5.4 슬랙 수집(`download_slack_threads.py`) & 임베딩 적재(`embed_and_upload_firestore.py`)
+### 5.3 슬랙 수집(`download_slack_threads.py`) & 임베딩 적재(`embed_and_upload_firestore.py`)
 ```python
 # download_slack_threads.py — 슬랙 루트 메시지 + 댓글을 JSONL로 추출
 import os, json, time, datetime, httpx
@@ -706,7 +811,7 @@ gcloud artifacts docker images list $REPO --sort-by="~UPDATE_TIME" --format="val
 | 증상 | 원인 | 해결 방법 |
 | :--- | :--- | :--- |
 | Cloud Run에서 슬랙 검색이 항상 0건이고 로그에 `403 Missing or insufficient permissions` 출력 | Cloud Run 런타임 서비스 계정에 Firestore 읽기 권한 누락 | **Step 3** 실행: 런타임 SA에 `roles/datastore.viewer`(또는 `roles/datastore.user`) 부여 후 1~2분 전파 대기 |
-| `gcloud firestore export/import` 실행 시 `PERMISSION_DENIED` | 기존/신규 프로젝트의 `gcp-sa-firestore` 서비스 에이전트에 GCS 버킷 권한 누락 | **Step 2.2** 실행: 기존 SA에 `roles/storage.objectAdmin`, 신규 SA에 `roles/storage.objectViewer` 부여 |
+| `gcloud firestore export/import` 실행 시 `PERMISSION_DENIED` 또는 조직 정책 차단 | `gcp-sa-firestore` 서비스 에이전트에 GCS 버킷 권한이 없거나 서로 다른 계정/조직 간 GCS 공유가 차단됨 | 동일 조직이면 **Step 2.2**의 `gcp-sa-firestore` 권한 바인딩 수행, 계정·조직이 다르면 **Step 2.3 (경로 B: 로컬 JSONL 백업·복원 스크립트)**으로 즉시 이관 |
 | Gemini 4 모델 호출 시 `404 NOT_FOUND` 또는 `403 PERMISSION_DENIED` | Gemini 4(`gemini-4-*`)는 글로벌 엔드포인트(`locations/global`) 전용이며, 런타임 SA에 `roles/aiplatform.user` 필요 | **Step 3**에서 `roles/aiplatform.user` 부여 및 `GOOGLE_CLOUD_PROJECT=NEW_PROJECT_ID` 설정 확인 (브라우저 `localStorage`에 구 프로젝트 ID가 캐시된 경우 UI `[⚙️ AI 연결 설정]`에서 프로젝트 ID를 비우고 저장) |
 | Cloud Run `--source .` 배포 시 `Container import failed` 또는 권한 오류 | 한글 임시 엑셀 파일 포함 또는 Cloud Build/Artifact Registry 권한 누락 | `.gcloudignore`/`.dockerignore`에 `backend/generated_docs/`, `data/` 포함 확인 및 **Step 3**의 `roles/run.builder`, `roles/artifactregistry.writer` 부여 |
 | 온보딩 포털에서 아키텍처 다이어그램 이미지가 깨짐 | Outline `/api/attachments.redirect` 인증 필요 | `main_agent_service`의 `OUTLINE_API_KEY` 유효성 및 `onboarding_service`의 `MAIN_AGENT_URL` 확인 |

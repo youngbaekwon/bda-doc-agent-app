@@ -3,14 +3,14 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 set SERVICE_NAME=bda-doc-agent
-set REGION=asia-northeast3
-set PROJECT_ID=turing-outrider-509407-d7
+if not defined REGION set REGION=asia-northeast3
+if not defined PROJECT_ID set PROJECT_ID=turing-outrider-509407-d7
 
 set OUTLINE_API_KEY_VAL=ol_api_hT59gdzGKOfZuPVnHHgdHX9eS8l2eRPlDs7oDt
 set OUTLINE_API_URL_VAL=https://docs.opsman.kr/api
 set OUTLINE_VERIFY_SSL_VAL=true
 set OUTLINE_READ_ONLY_VAL=true
-set FIRESTORE_PROJECT_ID_VAL=%PROJECT_ID%
+set FIRESTORE_PROJECT_ID_VAL=
 set FIRESTORE_COLLECTION_VAL=slack_embeddings
 set VERTEX_GEMINI_API_KEY_VAL=
 
@@ -19,16 +19,18 @@ if exist ".env" (
         set "K=%%A"
         set "V=%%B"
         if not "!K:~0,1!"=="#" (
+            if "!K!"=="GOOGLE_CLOUD_PROJECT" if not "!V!"=="" set "PROJECT_ID=!V!"
             if "!K!"=="OUTLINE_API_KEY" set "OUTLINE_API_KEY_VAL=!V!"
             if "!K!"=="OUTLINE_API_URL" set "OUTLINE_API_URL_VAL=!V!"
             if "!K!"=="OUTLINE_VERIFY_SSL" set "OUTLINE_VERIFY_SSL_VAL=!V!"
             if "!K!"=="OUTLINE_READ_ONLY" set "OUTLINE_READ_ONLY_VAL=!V!"
-            if "!K!"=="FIRESTORE_PROJECT_ID" set "FIRESTORE_PROJECT_ID_VAL=!V!"
+            if "!K!"=="FIRESTORE_PROJECT_ID" if not "!V!"=="" set "FIRESTORE_PROJECT_ID_VAL=!V!"
             if "!K!"=="FIRESTORE_COLLECTION" set "FIRESTORE_COLLECTION_VAL=!V!"
             if "!K!"=="VERTEX_GEMINI_API_KEY" set "VERTEX_GEMINI_API_KEY_VAL=!V!"
         )
     )
 )
+if "%FIRESTORE_PROJECT_ID_VAL%"=="" set "FIRESTORE_PROJECT_ID_VAL=%PROJECT_ID%"
 
 echo ====================================================================
 echo Deploying Main BDA Agent (%SERVICE_NAME%) from main_agent_service/

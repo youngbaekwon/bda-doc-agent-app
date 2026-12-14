@@ -6,6 +6,8 @@
 
 > 📘 **타 GCP 프로젝트 이관, Slack API 수집, Vertex AI 임베딩 및 Firestore 적재, Cloud Run 배포 상세 가이드**:
 > 👉 **[`runbook.md` (운영 및 타 프로젝트 이관 상세 런북)](./runbook.md)** 문서를 참고하세요.
+> 🏛️ **두 서비스(`bda-doc-agent` & `bda-onboarding-portal`) 통합 아키텍처 및 상세 설계서**:
+> 👉 **[`DESIGN_DOCUMENT.md` (시스템 상세 설계서)](./DESIGN_DOCUMENT.md)** 문서를 참고하세요.
 
 ---
 
