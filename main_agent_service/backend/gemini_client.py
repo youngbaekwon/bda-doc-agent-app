@@ -15,7 +15,7 @@ load_dotenv()
 DEFAULT_GCP_PROJECT = (
     os.getenv("GOOGLE_CLOUD_PROJECT")
     or os.getenv("FIRESTORE_PROJECT_ID")
-    or "turing-outrider-509407-d7"
+    or "engaged-talon-518322-n0"
 )
 
 SUPPORTED_MODELS: List[Dict[str, str]] = [

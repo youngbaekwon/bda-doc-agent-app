@@ -48,12 +48,12 @@ bda_doc_agent_app/
 
 ---
 
-## 🌐 Cloud Run 배포 주소 (`turing-outrider-509407-d7` / `asia-northeast3`)
+## 🌐 Cloud Run 배포 주소 (`engaged-talon-518322-n0` / `asia-northeast3`)
 
 - **메인 BDA 작업계획서 & Q&A 에이전트 (`bda-doc-agent`)**:
-  👉 https://bda-doc-agent-uaxyhrgyia-du.a.run.app
+  👉 https://bda-doc-agent-jr7wsynkqa-du.a.run.app
 - **신규 입사자 온보딩 포털 (`bda-onboarding-portal`)**:
-  👉 https://bda-onboarding-portal-uaxyhrgyia-du.a.run.app
+  👉 https://bda-onboarding-portal-jr7wsynkqa-du.a.run.app
 
 ---
 

@@ -89,7 +89,7 @@ class FirestoreClient:
     """
 
     def __init__(self):
-        self.project_id = os.getenv("FIRESTORE_PROJECT_ID", "turing-outrider-509407-d7").strip()
+        self.project_id = os.getenv("FIRESTORE_PROJECT_ID", "engaged-talon-518322-n0").strip()
         self.collection_name = os.getenv("FIRESTORE_COLLECTION", "slack_embeddings").strip()
         self.embedding_model = os.getenv("FIRESTORE_EMBEDDING_MODEL", "text-embedding-004").strip()
         self.vertex_api_key = (

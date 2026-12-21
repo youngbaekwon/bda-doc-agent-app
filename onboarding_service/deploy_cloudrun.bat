@@ -5,12 +5,12 @@ cd /d "%~dp0"
 set SERVICE_NAME=bda-onboarding-portal
 set MAIN_SERVICE=bda-doc-agent
 if not defined REGION set REGION=asia-northeast3
-if not defined PROJECT_ID set PROJECT_ID=turing-outrider-509407-d7
+if not defined PROJECT_ID set PROJECT_ID=engaged-talon-518322-n0
 
 if exist "..\main_agent_service\.env" (
     for /f "usebackq tokens=1,* delims==" %%A in ("..\main_agent_service\.env") do (
         if "%%A"=="GOOGLE_CLOUD_PROJECT" if not "%%B"=="" set "PROJECT_ID=%%B"
-        if "%%A"=="FIRESTORE_PROJECT_ID" if not "%%B"=="" if "!PROJECT_ID!"=="turing-outrider-509407-d7" set "PROJECT_ID=%%B"
+        if "%%A"=="FIRESTORE_PROJECT_ID" if not "%%B"=="" if "!PROJECT_ID!"=="engaged-talon-518322-n0" set "PROJECT_ID=%%B"
     )
 )
 
@@ -19,7 +19,7 @@ for /f "delims=" %%i in ('gcloud run services describe %MAIN_SERVICE% --project 
     if not "%%i"=="" set MAIN_URL=%%i
 )
 if "%MAIN_URL%"=="" (
-    echo [ERROR] Could not resolve %MAIN_SERVICE% URL in project %PROJECT_ID% (%REGION%). Deploy main_agent_service first.
+    echo [ERROR] Could not resolve %MAIN_SERVICE% URL in project %PROJECT_ID% - %REGION%. Deploy main_agent_service first.
     exit /b 1
 )
 
@@ -34,6 +34,7 @@ call gcloud run deploy %SERVICE_NAME% ^
   --region %REGION% ^
   --platform managed ^
   --allow-unauthenticated ^
+  --no-invoker-iam-check ^
   --memory 512Mi ^
   --cpu 1 ^
   --timeout 300 ^

@@ -358,24 +358,22 @@ print(f"[IMPORT DONE] Total {total} docs restored to {NEW_PROJECT}/slack_embeddi
 
 원본 프로젝트(`turing-outrider-509407-d7`)와 동일하게 **① 전체 컬렉션 768차원 벡터 인덱스**와 **② `channel` 필터 결합 복합 벡터 인덱스** 2종을 모두 생성합니다.
 
-##### Windows PowerShell
+##### Windows PowerShell (Windows `cmd.exe` 따옴표 파싱 충돌을 방지하는 Firestore Admin REST API 방식 권장)
 ```powershell
-$NEW_PROJECT_ID = "your-new-gcp-project-id"
+@'
+import subprocess, httpx
+NEW_PROJECT = "your-new-gcp-project-id"
+token = subprocess.check_output("gcloud.cmd auth print-access-token", shell=True, text=True).strip()
+idx_url = f"https://firestore.googleapis.com/v1/projects/{NEW_PROJECT}/databases/(default)/collectionGroups/slack_embeddings/indexes"
+headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
-# 1) 단일 벡터 인덱스 (embedding 768차원 Flat)
-gcloud firestore indexes composite create `
-  --project=$NEW_PROJECT_ID `
-  --collection-group=slack_embeddings `
-  --query-scope=COLLECTION `
-  --field-config='field-path=embedding,vector-config={"dimension":"768","flat":"{}"}'
-
-# 2) 채널 + 벡터 복합 인덱스 (channel ASCENDING + embedding 768차원 Flat)
-gcloud firestore indexes composite create `
-  --project=$NEW_PROJECT_ID `
-  --collection-group=slack_embeddings `
-  --query-scope=COLLECTION `
-  --field-config="field-path=channel,order=ASCENDING" `
-  --field-config='field-path=embedding,vector-config={"dimension":"768","flat":"{}"}'
+for idx_body in [
+    {"queryScope": "COLLECTION", "fields": [{"fieldPath": "embedding", "vectorConfig": {"dimension": 768, "flat": {}}}]},
+    {"queryScope": "COLLECTION", "fields": [{"fieldPath": "channel", "order": "ASCENDING"}, {"fieldPath": "embedding", "vectorConfig": {"dimension": 768, "flat": {}}}]},
+]:
+    r = httpx.post(idx_url, headers=headers, json=idx_body, timeout=20.0)
+    print("Index create status:", r.status_code, r.text[:160])
+'@ | python -
 
 # 인덱스 상태 확인 (STATE가 READY가 될 때까지 대기)
 gcloud firestore indexes composite list --project=$NEW_PROJECT_ID
@@ -525,6 +523,7 @@ gcloud run deploy bda-doc-agent \
   --region "${REGION}" \
   --platform managed \
   --allow-unauthenticated \
+  --no-invoker-iam-check \
   --memory 1Gi \
   --cpu 1 \
   --timeout 300 \
@@ -541,6 +540,7 @@ gcloud run deploy bda-onboarding-portal \
   --region "${REGION}" \
   --platform managed \
   --allow-unauthenticated \
+  --no-invoker-iam-check \
   --memory 512Mi \
   --cpu 1 \
   --timeout 300 \
